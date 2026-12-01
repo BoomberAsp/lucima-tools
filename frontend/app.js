@@ -484,8 +484,9 @@ function initBottomLogDock() {
 
 // ---------- 登录 ----------
 // 登录卡片的单一状态框。kind: hint / pending / ok / err。
-const LOGIN_HINT =
-  '不再保存密码；登录成功后由系统安全存储登录token。';
+const LOGIN_HINT = window.LUCIMA_WEB_TRIAL === true
+  ? "请从列表选择已在 QQ 绑定并授权的账号。新账号请先在原 QQ 会话扫码登录。"
+  : "不再保存密码；登录成功后由系统安全存储登录token。";
 function loginStatus(html, kind = "hint") {
   const box = $("loginStatus");
   if (!box) return;
@@ -6602,6 +6603,12 @@ async function checkGameDataFromDev() {
 }
 
 function initUpdateUI() {
+  if (window.LUCIMA_WEB_TRIAL === true) {
+    updateStartupBlocked = false;
+    setLoginUpdateGate(true);
+    $("aboutUpdateBtn")?.classList.add("hidden");
+    return;
+  }
   $("gameDataCheckBtn")?.addEventListener("click", checkGameDataFromDev);
   window.addEventListener("lucima:section-change", event => {
     if (event.detail?.section === "about") {
