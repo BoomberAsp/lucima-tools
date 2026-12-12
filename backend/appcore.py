@@ -14,20 +14,24 @@ import json
 import os
 import re
 import threading
+import uuid
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import config
-from . import accounts
+from . import chip_craft, config, game_clock, equipment_sale, inventory_sale
+from . import accounts, summon_history
 from . import background_timer
 from . import redeem_codes
 from .guild import GuildService, describe_error
-from .guild_jobs import manager as guild_jobs
+from .gacha import manager as gacha_jobs, star_index
 from .logutil import log
-from .game_client import GameClient, GameError, GameMessage, TaskDeferred, is_duplicate_login_message
+from .game_client import (
+    DuplicateLoginError, GameClient, GameError, GameMessage, MaintenanceError, TaskDeferred, is_duplicate_login_message,
+    _instance_id,
+)
 from .portal import (
-    PortalError, access_token_expires_at, access_token_needs_refresh,
+    PortalCredentialError, PortalError, access_token_expires_at, access_token_needs_refresh,
     portal_login_v2, portal_refresh_v2,
 )
 from .tasks import (
@@ -42,7 +46,8 @@ from .tasks import (
     activity_scenes, query_support_friends, activity_once, cleanup_urgent_missions,
     support_brief, trim_support_entry,
     store_shelves, store_buy,
-    item_name, abyss_scenes, abyss_scene_effects, abyss_role_briefs, normalize_abyss_config, abyss_claim_rewards,
+    item_name, _collect_items, _fmt_items, mailbox_snapshot, _query_mail, abyss_scenes, abyss_scene_effects,
+    abyss_role_briefs, normalize_abyss_config, abyss_claim_rewards,
 )
 
 
@@ -97,11 +102,11 @@ def _avatar_index() -> dict[str, str]:
 
 
 def avatar_url(hero_id: str | None) -> str | None:
-    fname = _avatar_index().get(hero_id or "")
+    fname = _avatar_index().get(hero_id) if isinstance(hero_id, str) and hero_id else None
     return f"/assets/avatars/{fname}" if fname else None
 
 
-def summarize(state: dict) -> dict:
+def summarize(state: dict, *, gauges: dict | None = None) -> dict:
     """从庞大的登录响应里抽取要展示的关键信息。"""
     info = state.get("Info", {})
 
@@ -140,9 +145,14 @@ def summarize(state: dict) -> dict:
             "mystery": count(CURRENCY_IDS["mystery"]),
             "galaxy": count(CURRENCY_IDS["galaxy"]),
         },
-        "stamina": gauge(CURRENCY_IDS["stamina"]),
-        "flag": gauge(CURRENCY_IDS["flag"]),
+        "stamina": (gauges or {}).get("stamina", gauge(CURRENCY_IDS["stamina"])),
+        "flag": (gauges or {}).get("flag", gauge(CURRENCY_IDS["flag"])),
     }
+
+
+def _resource_gauges(acc) -> dict:
+    getter = getattr(acc.client, "resource_gauges", None)
+    return getter() if callable(getter) else {}
 
 
 # ---------- 团员 / 物品清单（基本信息页展示） ----------
@@ -189,6 +199,38 @@ def _role_job() -> dict:
     return _ROLE_JOB if _ROLE_JOB is not None else resources.read_json("assets/role_jobs.json", {})
 
 
+# LineRoleInfo.Get_ToNextLVIntimacy uses level-local points; level 10 is full.
+_INTIMACY_THRESHOLDS = (5, 45, 50, 100, 150, 200, 250, 300, 400)
+
+
+def _role_contacts(state):
+    contacts = {}
+    for row in (state.get("LineRoleDataContainer") or {}).get("RoleList") or []:
+        info = row.get("Info") or {}
+        if info.get("StaticID"):
+            contacts[info["StaticID"]] = info
+    return contacts
+
+
+def _role_intimacy(contact):
+    level = min(len(_INTIMACY_THRESHOLDS) + 1, max(1, int(contact.get("IntimacyLV") or 1)))
+    target = _INTIMACY_THRESHOLDS[level - 1] if level <= len(_INTIMACY_THRESHOLDS) else 0
+    return {"level": level, "points": int(contact.get("Intimacy") or 0), "next": target}
+
+
+def _add_role_display_data(state: dict, heroes: list[dict]) -> None:
+    elements, jobs, stars = _role_element(), _role_job(), star_index()
+    contacts = _role_contacts(state)
+    for hero in heroes:
+        sid = hero["staticId"]
+        # Copies have separate combat levels but share a single Line contact.
+        hero.update(
+            avatar=avatar_url(sid), grade=GRADE_BY_IMPRINT.get(int(hero.get("imprint") or 0), ""),
+            element=elements.get(sid), job=jobs.get(sid), initialStar=stars.get(sid),
+            intimacy=_role_intimacy(contacts.get(sid, {})),
+        )
+
+
 def _roster_items(raw_items: list[dict]) -> list[dict]:
     """Project stackable inventory into the visible warehouse list."""
     rank = _item_rank()
@@ -217,25 +259,21 @@ def _roster(state: dict) -> dict:
     但排除已在顶部单独展示的资源（金币/钻石/能源电池/能源/旗帜/招募/神秘/银河），
     避免与顶部资产列重复。
     """
-    elements = _role_element()
-    jobs = _role_job()
-
     heroes = []
     for r in state.get("RoleDataContainer", {}).get("Roles", []):
         sid = str(r.get("StaticID", ""))
         imp = int(r.get("ImprintLV") or 0)
         heroes.append({
             "id": sid,
+            "roleId": _instance_id(r),
+            "staticId": sid,
             "name": item_name(sid),
             "level": r.get("LV"),
             "imprint": imp,
-            "grade": GRADE_BY_IMPRINT.get(imp, ""),
-            "avatar": avatar_url(sid),
-            "element": elements.get(sid),
-            "job": jobs.get(sid),
             "star": r.get("Star"),
             "awaken": r.get("AwakenLV"),
         })
+    _add_role_display_data(state, heroes)
     # 排序：星级 > 潜能 > 等级 > ID
     heroes.sort(key=lambda h: (-(h["star"] or 0), -(h["imprint"] or 0),
                                -(h["level"] or 0), h["id"]))
@@ -267,7 +305,7 @@ def inventory(account: str, since: int | None = None, epoch: str | None = None) 
                       "removed": sorted(removed - shown)},
         "inventoryEpoch": snapshot["epoch"],
         "inventoryRevision": snapshot["revision"],
-        "status": summarize(acc.client.account_state or {}),
+        "status": summarize(acc.client.account_state or {}, gauges=_resource_gauges(acc)),
     }
 
 
@@ -288,6 +326,23 @@ def roster(account: str) -> dict:
 # ---------- bootstrap / 登录 ----------
 _AUTH_REFRESH_LOCKS: dict[str, threading.Lock] = {}
 _AUTH_REFRESH_LOCKS_GUARD = threading.Lock()
+_SESSION_OPERATIONS: dict[str, str] = {}
+_SESSION_OPERATIONS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _session_operation(account: str | None, action: str):
+    """Reserve this account across requests without blocking other accounts' logins."""
+    key = (account or "").strip().casefold()
+    with _SESSION_OPERATIONS_LOCK:
+        if key in _SESSION_OPERATIONS:
+            raise ApiError(409, f"该账号正在{_SESSION_OPERATIONS[key]}，请稍候")
+        _SESSION_OPERATIONS[key] = action
+    try:
+        yield
+    finally:
+        with _SESSION_OPERATIONS_LOCK:
+            del _SESSION_OPERATIONS[key]
 
 
 def _auth_refresh_lock(email: str) -> threading.Lock:
@@ -307,7 +362,8 @@ def _refresh_account_auth(email: str, auth: dict, force: bool = False) -> dict:
     if not force and not access_token_needs_refresh(str(auth.get("access_token") or "")):
         return auth
     with _auth_refresh_lock(email):
-        latest = (config.load_accounts().get(email) or {}).get("auth")
+        record = config.load_accounts(email).get(email) or {}
+        latest = record.get("auth")
         if latest and latest.get("access_token") != auth.get("access_token"):
             latest_is_usable = not access_token_needs_refresh(
                 str(latest.get("access_token") or "")
@@ -318,7 +374,22 @@ def _refresh_account_auth(email: str, auth: dict, force: bool = False) -> dict:
                 return auth
         if not force and not access_token_needs_refresh(str(auth.get("access_token") or "")):
             return auth
-        refreshed = portal_refresh_v2(auth)
+        try:
+            refreshed = portal_refresh_v2(auth)
+        except PortalCredentialError as error:
+            if latest and record.get("auth_blob"):
+                if (latest.get("access_token"), latest.get("refresh_token")) != (
+                    auth.get("access_token"), auth.get("refresh_token")
+                ):
+                    raise PortalError("已保存的凭证已变更，请重试") from error
+                try:
+                    marked = config.mark_auth_rejected(email, record["auth_blob"])
+                except RuntimeError as save_error:
+                    log.warning("账号 %s 的凭证状态无法保存: %s", email, save_error)
+                else:
+                    if not marked:
+                        raise PortalError("已保存的凭证已变更，请重试") from error
+            raise
         # Refresh Token 通常会轮换，必须先安全落盘再让运行中的客户端采用新值。
         config.save_account(email, auth=refreshed)
         auth.clear()
@@ -340,7 +411,9 @@ def _bootstrap_and_register(email: str, auth: dict, *, auth_refresher=None) -> a
     except PortalError as e:
         client.close()
         log.warning("账号 %s 登录凭证续期失败: %s", email, e)
-        raise ApiError(401, "登录凭证已过期，请重新输入密码登录") from e
+        if isinstance(e, PortalCredentialError):
+            raise ApiError(401, "登录凭证已失效，请重新输入密码登录") from e
+        raise ApiError(503, "登录凭证暂时无法续期，请稍后重试") from e
     except Exception as e:
         client.close()
         log.exception("游戏 bootstrap 失败: %s", e)
@@ -389,7 +462,7 @@ def _account_payload(acc: accounts.Account) -> dict:
     state = acc.client.account_state or {}
     payload = {
         "account": acc.email,
-        "status": summarize(state),
+        "status": summarize(state, gauges=_resource_gauges(acc)),
         "nextClaims": acc.next_claims(),
         "toggles": acc.toggles,
         "params": acc.params,
@@ -434,7 +507,7 @@ def _guild_account(account):
         if accounts.get(acc.email) is not acc:
             raise ApiError(401, "登录会话已变更，请使用当前账号")
         acc.require_current_day()
-        with acc._request_scope():
+        with acc._request_scope(guild_task=True):
             yield acc
     except (GameError, GameMessage) as error:
         status = 409 if is_duplicate_login_message(error) else 400
@@ -484,37 +557,13 @@ def guild_store_buy(account, data):
         return {'ok': True, **_status_snapshot(acc)}
 
 
-def guild_quests_query(account):
-    with _guild_account(account) as acc:
-        return GuildService(acc.client).quest_ids()
-
-
-def guild_quests_start(account, data):
-    acc = _require(account)
-    try:
-        if data.get("mode") == "score":
-            return guild_jobs.start_score(acc, requestId=data.get("requestId"))
-        if data.get("mode") not in (None, "rounds"):
-            raise GameError("未知周任务执行方式")
-        return guild_jobs.start_rewards(acc, rounds=data.get("rounds", 30), requestId=data.get("requestId"))
-    except GameError as error:
-        raise ApiError(400, str(error)) from error
-
-
-def guild_quests_status(account, job_id=None):
-    acc = _require(account, allow_disconnected=True)
-    return {**guild_jobs.status(acc.email, job_id, kind="quest_rewards"),
-            "guild": acc.guild_snapshot()}
-
-
-def guild_quests_cancel(account, job_id):
-    acc = _require(account, allow_disconnected=True)
-    if not job_id:
-        raise ApiError(400, "缺少任务 ID")
-    return guild_jobs.cancel(acc.email, job_id, kind="quest_rewards")
-
-
 # ---------- 端点处理（平台无关） ----------
+def _saved_login_profile(acc) -> dict:
+    info = (acc.client.account_state or {}).get("Info") or {}
+    return {key: value for key, value in (("name", info.get("Name")), ("leader_sid", info.get("LeaderSID")))
+            if isinstance(value, str) and value}
+
+
 def login(account: str, password: str) -> dict:
     """精简 V2 登录。密码仅用于本次请求，成功后只持久化加密 Token。"""
     account = (account or "").strip()
@@ -522,20 +571,20 @@ def login(account: str, password: str) -> dict:
         raise ApiError(400, "账号不能为空")
     if not password:
         raise ApiError(400, "请输入密码，或使用该账号已保存的 Token 登录")
-    try:
-        auth = portal_login_v2(account, password, config.get_device_id())
-    except PortalError as e:
-        log.warning("V2 门户登录失败: %s", e)
-        raise ApiError(400, f"门户登录失败：{e}")
-    acc = _bootstrap_and_register(account, auth)
-    try:
-        name = ((acc.client.account_state or {}).get("Info") or {}).get("Name")
-        config.save_account(account, auth=auth, name=name)
-    except Exception as e:
-        accounts.remove(account)
-        log.exception("账号 %s 的登录 Token 无法安全保存: %s", account, e)
-        raise ApiError(500, f"登录令牌无法安全保存：{e}")
-    return _account_payload(acc)
+    with _session_operation(account, "登录"):
+        try:
+            auth = portal_login_v2(account, password, config.get_device_id())
+        except PortalError as e:
+            log.warning("V2 门户登录失败: %s", e)
+            raise ApiError(400, f"门户登录失败：{e}")
+        acc = _bootstrap_and_register(account, auth)
+        try:
+            config.save_account(account, auth=auth, **_saved_login_profile(acc))
+        except Exception as e:
+            accounts.remove(account)
+            log.exception("账号 %s 的登录 Token 无法安全保存: %s", account, e)
+            raise ApiError(500, f"登录令牌无法安全保存：{e}")
+        return _account_payload(acc)
 
 
 def login_saved(account: str) -> dict:
@@ -543,22 +592,25 @@ def login_saved(account: str) -> dict:
     account = (account or "").strip()
     if not account:
         raise ApiError(400, "账号不能为空")
-    record = config.load_accounts().get(account)
-    if not record:
-        raise ApiError(404, "没有找到该账号的本地登录凭证")
-    if record.get("auth_error"):
-        raise ApiError(401, "本地 Token 无法解密，请重新输入密码登录")
-    auth = record.get("auth")
-    if not auth:
-        raise ApiError(401, "该账号没有已保存的 Token，请重新输入密码登录")
-    acc = _bootstrap_and_register(account, auth)
-    name = ((acc.client.account_state or {}).get("Info") or {}).get("Name")
-    if name and name != record.get("name"):
-        try:
-            config.save_account(account, name=name)
-        except Exception as error:
-            log.warning("账号 %s 的游戏昵称无法保存: %s", account, error)
-    return _account_payload(acc)
+    with _session_operation(account, "登录"):
+        record = config.load_accounts(account).get(account)
+        if not record:
+            raise ApiError(404, "没有找到该账号的本地登录凭证")
+        if record.get("auth_rejected"):
+            raise ApiError(401, "登录凭证已失效，请重新输入密码登录")
+        if record.get("auth_error"):
+            raise ApiError(401, "本地 Token 无法解密，请重新输入密码登录")
+        auth = record.get("auth")
+        if not auth:
+            raise ApiError(401, "该账号没有已保存的 Token，请重新输入密码登录")
+        acc = _bootstrap_and_register(account, auth)
+        profile = _saved_login_profile(acc)
+        if any(value != record.get(key) for key, value in profile.items()):
+            try:
+                config.save_account(account, **profile)
+            except Exception as error:
+                log.warning("账号 %s 的登录头像或昵称无法保存: %s", account, error)
+        return _account_payload(acc)
 
 
 def start_account_tasks(account: str | None) -> dict:
@@ -582,18 +634,23 @@ def list_accounts() -> dict:
     for email in emails:
         acc = online.get(email)
         rec = saved.get(email, {})
+        auth = rec.get("auth")
+        expired_without_refresh = bool(auth and not auth.get("refresh_token") and
+                                       access_token_needs_refresh(auth.get("access_token", "")))
+        token_error = bool(rec.get("auth_error") or rec.get("auth_rejected") or expired_without_refresh)
         item = {
             "account": email,
             "name": rec.get("name"),
+            "avatar": avatar_url(rec.get("leader_sid")),
             "online": acc is not None,
-            "hasToken": bool(rec.get("auth")),
-            "tokenError": bool(rec.get("auth_error")),
+            "hasToken": bool(auth) and not token_error,
+            "tokenError": token_error,
         }
         if acc:
             st = summarize(acc.client.account_state or {})
             item["name"] = st.get("name") or rec.get("name")
             item["level"] = st.get("level")
-            item["avatar"] = st.get("avatar")
+            item["avatar"] = st.get("avatar") or item["avatar"]
             item["connection"] = connection_status(email)
             item["toggles"] = acc.toggles
             item["params"] = acc.params
@@ -614,14 +671,16 @@ def restore_account(account: str) -> dict:
 
 def logout(account: str) -> dict:
     """下线一个在线账号（保留存档，可再连接）。"""
-    accounts.remove(account)
+    with _session_operation(account, "下线"):
+        accounts.remove(account)
     return {"ok": True}
 
 
 def delete_account(account: str) -> dict:
     """删除账号：下线 + 清除加密 Token、开关和其他账号设置。"""
-    accounts.remove(account)
-    config.delete_account(account)
+    with _session_operation(account, "删除"):
+        accounts.remove(account)
+        config.delete_account(account)
     return {"ok": True}
 
 
@@ -653,15 +712,25 @@ def auto_logs(account: str, since: int = 0) -> dict:
     if not acc:
         return {"entries": [], "logSeq": 0}
     entries = acc.logs_since(since)
+    main_story = _main_story_snapshot(acc.email)
     return {
         "entries": entries,
         # 游标只能指向本次已读取的记录，避免并发写入时跳过新日志。
         "logSeq": entries[-1]["seq"] if entries else since,
+        **({"mailClaim": acc.mail_claim_status()} if acc.toggles.get("auto_claim_mail") else {}),
+        **({"friendSupportClaim": acc.friend_support_status()} if acc.toggles.get("friend_support") else {}),
+        "mailRevision": getattr(acc.client, "_mail_revision", 0),
         "stateRevision": acc.state_revision,
         "stateSyncedAt": acc.state_synced_at,
         "stateSyncError": acc.state_sync_error,
         "abyssBattle": _abyss_snapshot(account or ""),
         "activityProgress": activity_progress_snapshot(account or ""),
+        "mainStoryRunning": main_story["running"],
+        "mainStoryBattle": main_story["battle"],
+        "mainStoryStage": main_story["stage"],
+        "gacha": gacha_jobs.status(acc),
+        "gachaHistoryRevision": summon_history.service.revision(acc),
+        "resourceGauges": _resource_gauges(acc),
         "guild": acc.guild_snapshot(),
         **_inventory_meta(acc),
     }
@@ -678,7 +747,7 @@ def _status_snapshot(acc) -> dict:
     if not st:
         return {}
     return {
-        "status": summarize(st),
+        "status": summarize(st, gauges=_resource_gauges(acc)),
         "nextClaims": acc.next_claims(),
         "guild": acc.guild_snapshot(),
         "stateRevision": acc.state_revision,
@@ -705,23 +774,24 @@ def refresh_status(account: str) -> dict:
     游戏没有单独查背包/货币的轻量接口，只有重登能拿到含游戏客户端内变化 + 体力恢复的
     权威全量。故此接口只在用户主动点"刷新"时调用，不做自动轮询（避免频繁重登）。
     """
-    acc = _require(account, allow_disconnected=True)
-    try:
-        with acc.lock, resources.pin():
-            state = acc.client.bootstrap()
-            # 与后台任务在同一把锁内重置，避免刚完成的体力邮件确认被并发清空。
-            acc.reset_task_runtime()
-            acc.note_state_refreshed()
-    except Exception as e:
-        log.exception("刷新（重登）失败: %s", e)
-        raise ApiError(400, f"刷新失败: {e}")
-    return {**_status_snapshot(acc), "arena": arena_state(acc)}
+    with _session_operation(account, "重新登录"):
+        acc = _require(account, allow_disconnected=True)
+        try:
+            with acc.lock, resources.pin():
+                acc.client.bootstrap()
+                # 与后台任务在同一把锁内重置，避免刚完成的体力邮件确认被并发清空。
+                acc.reset_task_runtime()
+                acc.note_state_refreshed()
+        except Exception as e:
+            log.exception("刷新（重登）失败: %s", e)
+            raise ApiError(400, f"刷新失败: {e}")
+        return {**_status_snapshot(acc), "arena": arena_state(acc)}
 
 
 def arena_state(acc) -> dict:
     """竞技场展开页要的状态：10 个 NPC 的名字 + 各自下次可挑战时刻。
 
-    冷却取 **max(登录快照算出的档期, 本工具扫荡后拿到的 nextMs)**，再和失败退避
+    冷却取 **max(登录快照算出的档期, 本工具扫荡后拿到的 nextMs) + 5 秒**，再和失败退避
     `retryMs` 一起决定闸门。
 
     快照那份怎么来的：`PVPData.NPCPVPInfoList` 有 30 条(10 NPC × 普通/困难/地狱)，
@@ -730,7 +800,7 @@ def arena_state(acc) -> dict:
     不需要分辨哪条是地狱级、也不需要额外请求 QueryPVPData。详见
     `tasks.arena_next_times`（含 7/7 实测验证）。
     """
-    from .tasks import arena_npcs, arena_next_times
+    from .tasks import arena_npcs, arena_next_times, arena_ready_time, arena_flag_status
     rt = acc.task_runtime.get("arena_npc") or {}
     next_map = rt.get("nextMs") or {}
     retry_map = rt.get("retryMs") or {}
@@ -738,10 +808,16 @@ def arena_state(acc) -> dict:
     snap_map = arena_next_times(acc.client.account_state or {})
     params = (acc.params.get("arena_npc") or {})
     picked = [int(x) for x in (params.get("picked") or [])]
+    flags = arena_flag_status(acc.client)
+    now_ms = int(time.time() * 1000)
+    server_now_ms = game_clock.now_ms(acc.client)
     items = []
     for it in arena_npcs():
         sid = it["sceneId"]
-        nxt = max(snap_map.get(sid) or 0, next_map.get(sid) or 0) or None
+        server_deadline = arena_ready_time(snap_map.get(sid), next_map.get(sid))
+        nxt = (game_clock.local_deadline(acc.client, server_deadline, local_now_ms=now_ms,
+                                         server_now_ms=server_now_ms)
+               if server_deadline else None)
         paused = bool(waiting.get(sid))
         items.append({
             **it,
@@ -749,6 +825,8 @@ def arena_state(acc) -> dict:
             "nextMs": None if paused else nxt,
             "retryMs": None if paused else retry_map.get(sid),
             "waitingForLogin": paused,
+            "waitingForFlags": (not paused and not flags["ready"]
+                                and max(nxt or 0, retry_map.get(sid) or 0) <= now_ms),
             "waiting": acc.automation_wait_reason(),
         })
     return {"npcs": items, "teamId": str(params.get("teamId") or "0"),
@@ -774,7 +852,45 @@ def voting_options(account: str) -> dict:
     acc = _require(account, allow_disconnected=True)
     with resources.pin():
         return status(acc.client.account_state, acc.params.get('activity_vote'),
-                      acc.task_runtime.get('activity_vote'), candidates=True)
+                      acc.task_runtime.get('activity_vote'),
+                      now_ms=game_clock.now_ms(acc.client), candidates=True)
+
+
+def anniversary_options(account: str) -> dict:
+    """Read anniversary progress from the login and incremental quest cache."""
+    from .anniversary import status
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        data = status(acc.client.account_state, runtime=acc.task_runtime.get('anniversary'),
+                      now_ms=game_clock.now_ms(acc.client))
+        data['localNowMs'] = int(time.time() * 1000)
+        return data
+
+
+def activity_store_options(account: str) -> dict:
+    """Read event-shop shelves from cached account and official game data."""
+    from .activity_store import status
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        return status(acc.client.account_state, acc.params.get('activity_store'),
+                      acc.task_runtime.get('activity_store'), now_ms=game_clock.now_ms(acc.client))
+
+
+def activity_store_buy(account: str, store_id: str, item_id: str, count: int, start_ms: int | None, *, picks=None) -> dict:
+    from .activity_store import buy_batch, buy_one, status
+    acc = _require(account)
+    with acc.lock, resources.pin():
+        try:
+            runtime = acc.task_runtime.setdefault('activity_store', {})
+            params = acc.params.get('activity_store')
+            if picks is None:
+                result = buy_one(acc.client, store_id, item_id, count, start_ms, params=params, runtime=runtime)
+            else:
+                result = buy_batch(acc.client, picks, params=params, runtime=runtime)
+            shelf = status(acc.client.account_state, params, runtime, now_ms=game_clock.now_ms(acc.client))
+            return {**result, 'shelf': shelf, **_status_snapshot(acc)}
+        except GameError as error:
+            raise ApiError(400, str(error)) from error
 
 
 def arena_set(account: str, picked: list | None, team_id: str | None) -> dict:
@@ -835,6 +951,18 @@ def run(account: str, task_ids: list[str], params: dict) -> dict:
             except Exception as e:
                 results.append({"id": tid, "name": name, "ok": False, "detail": str(e)})
     return {"results": results}
+
+
+def mailbox_options(account: str, refresh: bool = False) -> dict:
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        if refresh:
+            try:
+                with acc.lock:
+                    _query_mail(acc.client, incremental=True)
+            except Exception as error:
+                return {**mailbox_snapshot(acc.client), "refreshError": str(error)}
+        return mailbox_snapshot(acc.client)
 
 
 def shop_reset_ep(account: str, use_gold: bool, auto_buy: list[str],
@@ -973,10 +1101,93 @@ def sweep_options(account: str, kind: str = "hunt") -> dict:
     return {"elements": elements, "scenes": scenes, "teams": list_teams(acc.client)}
 
 
-def sweep_run(account: str, scene_id: str, team_id: str, quick_battle: bool = True) -> dict:
+def equipment_sale_action(account, rule, *, execute=False, confirmation=None):
+    acc = _require(account, allow_disconnected=not execute)
+    try:
+        with (acc.lock if execute else nullcontext()), resources.pin():
+            items = equipment_sale.candidates(acc.client, equipment_sale.normalize(rule))
+            signature = equipment_sale.token(items)
+            if execute:
+                if not items or signature != confirmation:
+                    raise ApiError(409, "匹配装备已变化，请重新确认")
+                return {"detail": equipment_sale.sell(acc.client, items)}
+            for item in items:
+                item["name"] = item_name(item["staticID"])
+            state = acc.client.account_state or {}
+            return {"items": items, "confirmation": signature,
+                    "chipReserve": chip_craft.reserve_counts(state),
+                    "chipReserveLevel": chip_craft.building_level(state, "IngredientStorageBuildingLV")}
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def inventory_sale_action(account, kind, rule, *, execute=False, confirmation=None):
+    if kind not in ("role", "artifact"):
+        raise ApiError(400, "请选择团员或羁绊")
+    acc = _require(account, allow_disconnected=not execute)
+    client = acc.client
+    roles = kind == "role"
+    action, unit = ("传送", "名团员") if roles else ("分解", "张羁绊")
+    completed = 0
+    try:
+        # A snapshot preview only waits for the current settlement, even during a long task.
+        with (acc.lock if execute else nullcontext()), resources.pin(), getattr(client, "_call_serial_lock", nullcontext()):
+            if execute and _require(account) is not acc:
+                raise ApiError(409, "账号会话已变化，请重新确认")
+            preview = inventory_sale.preview(client, kind, rule)
+            signature = equipment_sale.token([account, kind, preview])
+            ids = preview.pop("ids")
+            if not execute:
+                return {**preview, "confirmation": signature}
+            if not ids or signature != confirmation:
+                raise ApiError(409, "分解预览已变化，请重新确认")
+            sell = client.sell_roles if roles else client.sell_artifacts
+            # The role panel accepts 12. For artifacts use the observed four-card batch.
+            batch_size = 12 if roles else 4
+            rewards = {}
+            for start in range(0, len(ids), batch_size):
+                batch = ids[start:start + batch_size]
+                response = sell(batch)
+                completed += len(batch)
+                _collect_items((response.get("Drop") or {}).get("Items") or [], rewards)
+            detail = f"已{action} {completed} {unit}"
+            if rewards:
+                detail += f"，获得{_fmt_items(rewards)}"
+            return {"detail": detail}
+    except (GameError, GameMessage) as error:
+        completed += getattr(error, "confirmed_count", 0)
+        detail = f"已{action} {completed} {unit}。{error}" if completed else str(error)
+        status = 409 if isinstance(error, (MaintenanceError, DuplicateLoginError)) else 400
+        raise ApiError(status, detail) from error
+
+
+def start_drop_batch(account, rule):
     acc = _require(account)
     try:
-        with acc.lock, resources.pin():
+        batch = equipment_sale.DropBatch(rule)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+    with acc.lock:
+        key = uuid.uuid4().hex
+        acc.sale_batches[key] = batch
+    return {"batchId": key}
+
+
+def finish_drop_batch(account, key):
+    acc = _require(account, allow_disconnected=True)
+    if not isinstance(key, str):
+        raise ApiError(400, "缺少任务批次")
+    with acc.lock, resources.pin():
+        batch = acc.sale_batches.pop(key, None)
+        if batch is not None:
+            batch.finish(acc)
+    return {"ok": True}
+
+
+def sweep_run(account: str, scene_id: str, team_id: str, quick_battle: bool = True, sale_rule=None, batch_id=None) -> dict:
+    acc = _require(account)
+    try:
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
             r = sweep_once(acc.client, scene_id, team_id, quick_battle)
     except GameError as e:
         raise ApiError(400, str(e))
@@ -992,23 +1203,42 @@ def _decorate_support(brief: dict) -> dict:
     return brief
 
 
-def activity_options(account: str) -> dict:
-    """活动关卡选项：当期全部已解锁关卡 + 队伍 + 助战好友 + 助战收藏夹。
+def _saved_support_favorites(email: str) -> list[dict]:
+    return sorted(
+        (_decorate_support(brief) for entry in config.load_support_favs(email).values()
+         if (brief := support_brief(entry)) is not None),
+        key=lambda brief: str(brief.get("name") or ""),
+    )
 
-    助战列表原始条目缓存到 Account.support_cache 供 activity_run 构建 payload。
+
+def activity_options(account: str) -> dict:
+    """从本地账号快照读取活动、关卡和队伍。"""
+    from .activity_progress import options as progress_options
+    acc = _require(account, allow_disconnected=True)
+    state = acc.client.account_state or {}
+    with resources.pin():
+        now_ms = game_clock.now_ms(acc.client)
+        return {
+            "scenes": activity_scenes(state, now_ms=now_ms),
+            "activities": progress_options(state, now=now_ms / 1000),
+            "teams": list_teams(acc.client),
+            "supportFavorites": _saved_support_favorites(acc.email),
+        }
+
+
+def activity_supports(account: str) -> dict:
+    """查询助战好友并缓存原始条目，供活动战斗使用。
     收藏夹(按账号存，见 config.load_support_favs)里的人**即使已不在助战列表**也照样
     返回，用存下来的快照打；若他还在列表里，则用列表新快照覆盖存档(自动刷新，对方
     升级/换装后数据保持最新)。
     """
-    from .activity_progress import options as progress_options
     acc = _require(account)
-    state = acc.client.account_state or {}
     try:
         with acc.lock, resources.pin():
             friends, raw = query_support_friends(acc.client)
+            acc.support_cache = raw
     except GameError as e:
         raise ApiError(400, str(e))
-    acc.support_cache = raw
 
     # 收藏夹：在线的用新快照刷新存档，不在线的沿用旧快照
     favs = config.load_support_favs(acc.email)
@@ -1029,13 +1259,73 @@ def activity_options(account: str) -> dict:
     for f in friends:
         f["fav"] = str(f["cuid"]) in fav_cuids
         _decorate_support(f)
-    return {
-        "scenes": activity_scenes(state),
-        "activities": progress_options(state),
-        "teams": list_teams(acc.client),
-        "supports": friends,
-        "favorites": fav_list,
-    }
+    return {"supports": friends, "favorites": fav_list}
+
+
+def gacha_options(account: str) -> dict:
+    from .gacha import options, gacha_milestones
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        state = acc.client.account_state or {}
+        now = game_clock.now_ms(acc.client) / 1000
+        pools = options(state, now=now)
+        pending = gacha_milestones.pending_claims(acc)
+        for pool in pools:
+            pool['milestones'] = gacha_milestones.tracks(state, pool, now, pending)
+        native = state.get('SummonSellSettingData') or {}
+        return {'pools': pools, 'job': gacha_jobs.status(acc),
+                'nativeSale': {key: native[key] for key in ('Star3RoleElements', 'Star4RoleElements',
+                               'IsSell3StarArtifact', 'IsSell4StarArtifact') if key in native},
+                'config': acc.params.get('gacha') or {}, 'dataVersion': resources.snapshot().version}
+
+
+def gacha_claim_milestones(account: str, pool_id) -> dict:
+    acc = _require(account)
+    try:
+        result = gacha_jobs.claim_milestones(acc, pool_id)
+    except (GameError, GameMessage) as error:
+        raise ApiError(400, str(error)) from error
+    return result
+
+
+def gacha_start(account: str, params, request_id) -> dict:
+    acc = _require(account)
+    try:
+        job = gacha_jobs.start(acc, params, request_id)
+        acc.params = {**acc.params, 'gacha': job['params']}
+        config.save_account(acc.email, toggles=acc.toggles, params=acc.params)
+        return {'job': job}
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def gacha_cancel(account: str, request_id=None) -> dict:
+    acc = _require(account, allow_disconnected=True)
+    return {'job': gacha_jobs.cancel(acc, request_id)}
+
+
+def gacha_selection(body) -> dict:
+    acc = _require(body.get('account'))
+    try:
+        gacha_jobs.change_selection(acc, body.get('poolId'), body.get('role'), body.get('expected'), body.get('remove'))
+        return gacha_options(acc.email)
+    except (GameError, GameMessage) as error:
+        raise ApiError(400, str(error)) from error
+
+
+def gacha_history(account: str, category='normal', kind='role', page=1, *,
+                  show_historical_pity=False, show_off_banner=True) -> dict:
+    acc = _require(account, allow_disconnected=True)
+    try:
+        return summon_history.service.snapshot(acc, category, kind, page, show_historical_pity=show_historical_pity,
+                                               show_off_banner=show_off_banner)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def gacha_history_sync(account: str) -> dict:
+    acc = _require(account)
+    return {'sync': summon_history.service.request(acc)}
 
 
 def support_fav_add(account: str, support_cuid: str) -> dict:
@@ -1058,6 +1348,27 @@ def support_fav_remove(account: str, support_cuid: str) -> dict:
     """从收藏夹移除。已不在收藏夹里也返回 ok（幂等）。"""
     acc = _require(account)
     return {"ok": True, "removed": config.delete_support_fav(acc.email, support_cuid)}
+
+
+def activity_rewards_options(account: str) -> dict:
+    from .activity_rewards import status
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        return status(acc.client.account_state or {}, now=game_clock.now_ms(acc.client) / 1000)
+
+
+def activity_claim_rewards(account: str, kind: str) -> dict:
+    from .activity_rewards import claim, status
+    acc = _require(account)
+    if activity_progress_snapshot(acc.email)['running']:
+        raise ApiError(409, '请在活动推关结束后领取奖励')
+    try:
+        with acc.lock, resources.pin():
+            result = claim(acc.client, kind)
+            result['rewards'] = status(acc.client.account_state or {}, now=game_clock.now_ms(acc.client) / 1000)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+    return {**result, **_status_snapshot(acc)}
 
 
 def _activity_support_entry(acc, support_cuid: str | None) -> dict | None:
@@ -1087,13 +1398,14 @@ def _normalize_urgent_specializations(value) -> list[str] | None:
 
 def activity_run(account: str, scene_id: str, team_id: str,
                  support_cuid: str | None = None, quick_battle: bool = True,
-                 urgent_specializations=None) -> dict:
+                 urgent_specializations=None, sale_rule=None, batch_id=None, reserve_urgent=False) -> dict:
     acc = _require(account)
     entry = _activity_support_entry(acc, support_cuid)
     urgent_modes = _normalize_urgent_specializations(urgent_specializations)
     try:
-        with acc.lock, resources.pin():
-            r = activity_once(acc.client, scene_id, team_id, entry, quick_battle)
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
+            r = activity_once(acc.client, scene_id, team_id, entry, quick_battle,
+                              reserve_urgent=reserve_urgent or urgent_modes is not None)
             if r.get("ok") and urgent_modes is not None:
                 try:
                     urgent = cleanup_urgent_missions(
@@ -1113,6 +1425,10 @@ def activity_run(account: str, scene_id: str, team_id: str,
 _activity_sessions_lock = threading.Lock()
 _activity_sessions: dict[str, threading.Event] = {}
 _activity_progress: dict[str, dict] = {}
+_main_story_sessions: dict[str, threading.Event] = {}
+_main_story_rewarding: set[str] = set()
+_main_story_battles: dict[str, dict] = {}
+_main_story_stages: dict[str, dict] = {}
 
 
 def activity_progress_snapshot(account: str) -> dict:
@@ -1129,7 +1445,7 @@ def activity_progress_cancel(account: str) -> dict:
     return {"ok": True, "running": event is not None}
 
 
-def activity_progress_run(account: str, family: str, team_id: str, support_cuid=None) -> dict:
+def activity_progress_run(account: str, family: str, team_id: str, support_cuid=None, sale_rule=None) -> dict:
     from . import activity_progress
     acc = _require(account)
     if not re.fullmatch(r"BH\d+", family or ""):
@@ -1139,7 +1455,7 @@ def activity_progress_run(account: str, family: str, team_id: str, support_cuid=
     from .maintenance import service as maintenance_service
     maintenance_service.track_event(event)
     with _activity_sessions_lock:
-        if acc.email in _activity_sessions:
+        if acc.email in _activity_sessions or acc.email in _main_story_sessions:
             raise ApiError(409, "当前账号已有自动推关正在运行")
         _activity_sessions[acc.email] = event
         _activity_progress.pop(acc.email, None)
@@ -1152,7 +1468,7 @@ def activity_progress_run(account: str, family: str, team_id: str, support_cuid=
                 _activity_progress[acc.email] = snapshot
 
     try:
-        with acc.lock, resources.pin():
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule):
             result = activity_progress.run(acc.client, family, team_id, entry,
                                            cancel_event=event, on_progress=on_progress,
                                            on_partial=lambda partial: acc.push_log(partial, ""))
@@ -1165,13 +1481,109 @@ def activity_progress_run(account: str, family: str, team_id: str, support_cuid=
     return {**result, "activityProgress": activity_progress_snapshot(acc.email), **_status_snapshot(acc)}
 
 
+def _main_story_snapshot(account: str) -> dict:
+    with _activity_sessions_lock:
+        return {"running": account in _main_story_sessions, "battle": _main_story_battles.get(account),
+                "stage": _main_story_stages.get(account)}
+
+
+def main_story_options(account: str, include_side: bool = False, *, replay_incomplete: bool = False) -> dict:
+    from . import main_story
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        try:
+            options = main_story.options(acc.client, include_side, replay_incomplete=replay_incomplete)
+        except GameError as error:
+            raise ApiError(400, str(error)) from error
+        favorites = _saved_support_favorites(acc.email)
+    live = _main_story_snapshot(acc.email)
+    return {**options, "stage": live["stage"] or options["stage"], "running": live["running"],
+            "supportFavorites": favorites}
+
+
+def main_story_cancel(account: str) -> dict:
+    acc = _require(account, allow_disconnected=True)
+    with _activity_sessions_lock:
+        event = _main_story_sessions.get(acc.email)
+        if event is not None:
+            event.set()
+    return {"ok": True, "running": event is not None}
+
+
+def main_story_rewards(account: str) -> dict:
+    from . import main_story
+    acc = _require(account)
+    with _activity_sessions_lock:
+        if acc.email in _main_story_sessions:
+            raise ApiError(409, "请在主线推关结束后领取奖励")
+        if acc.email in _main_story_rewarding:
+            raise ApiError(409, "主线奖励正在领取")
+        _main_story_rewarding.add(acc.email)
+    try:
+        with acc.lock, resources.pin():
+            result = main_story.claim_rewards(acc.client)
+            return {**result, **_status_snapshot(acc)}
+    finally:
+        with _activity_sessions_lock:
+            _main_story_rewarding.remove(acc.email)
+
+
+def main_story_run(account: str, team_id: str, support_cuid=None, include_side: bool = False, *,
+                   replay_incomplete: bool = False, sale_rule=None) -> dict:
+    from . import main_story
+    from .maintenance import service as maintenance_service
+    acc = _require(account)
+    if not isinstance(team_id, str) or not team_id:
+        raise ApiError(400, "请选择队伍")
+    event = threading.Event()
+    with _activity_sessions_lock:
+        if acc.email in _main_story_rewarding:
+            raise ApiError(409, "请在主线奖励领取结束后开始推关")
+        if acc.email in _activity_sessions or acc.email in _main_story_sessions:
+            raise ApiError(409, "当前账号已有自动推关正在运行")
+        _main_story_sessions[acc.email] = event
+
+    def on_progress(battle):
+        if battle is not None:
+            battle = _battle_progress_brief(battle)
+        with _activity_sessions_lock:
+            if _main_story_sessions.get(acc.email) is not event:
+                return
+            if battle is None:
+                _main_story_battles.pop(acc.email, None)
+            else:
+                _main_story_battles[acc.email] = battle
+
+    def on_stage(stage):
+        with _activity_sessions_lock:
+            if _main_story_sessions.get(acc.email) is event:
+                _main_story_stages[acc.email] = stage
+
+    try:
+        maintenance_service.track_event(event)
+        entry = _activity_support_entry(acc, support_cuid) if not event.is_set() else None
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule):
+            result = main_story.run(acc.client, team_id, entry, include_side=include_side,
+                                    replay_incomplete=replay_incomplete, cancel_event=event,
+                                    on_clear=lambda partial: acc.push_log(partial, ""),
+                                    on_progress=on_progress, on_stage=on_stage)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+    finally:
+        with _activity_sessions_lock:
+            del _main_story_sessions[acc.email]
+            _main_story_battles.pop(acc.email, None)
+            _main_story_stages.pop(acc.email, None)
+    return {**result, **_status_snapshot(acc)}
+
+
 def activity_clear_urgent(account: str, team_id: str,
-                          support_cuid: str | None = None) -> dict:
+                          support_cuid: str | None = None, sale_rule=None, batch_id=None) -> dict:
     """活动扫荡结束时，清空账号当前剩余的限时紧急任务。"""
     acc = _require(account)
     entry = _activity_support_entry(acc, support_cuid)
     try:
-        with acc.lock, resources.pin():
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
             result = cleanup_urgent_missions(
                 acc.client, team_id, entry, clear_all=True)
     except GameError as e:
@@ -1180,61 +1592,106 @@ def activity_clear_urgent(account: str, team_id: str,
     return result
 
 
+_ABYSS_FIRST_SCENE = "MysteriousRealm_1"
+# Each first-floor clear grants one point towards the active contact level.
+ABYSS_DEFAULT_REPEAT_COUNT = sum(_INTIMACY_THRESHOLDS)
+
+
+def _abyss_config(acc, scene_id, waves, auto_advance, repeat, repeat_count, stop_when_affinity_maxed):
+    if repeat:
+        if auto_advance:
+            raise GameError("重复战斗不能同时开启自动推关")
+        if scene_id not in (None, "", _ABYSS_FIRST_SCENE):
+            raise GameError("重复战斗仅可选择虚构深渊第一关")
+        if type(repeat_count) is not int or repeat_count < 1:
+            raise GameError("重复次数必须为正整数")
+        if type(stop_when_affinity_maxed) is not bool:
+            raise GameError("亲密满后自动停止的开关值无效")
+        scene_id = _ABYSS_FIRST_SCENE
+        if not isinstance(waves, dict) or any(
+                not isinstance(waves.get(side), list) or len(waves[side]) != 4 or not all(waves[side])
+                for side in ("upper", "lower")):
+            raise GameError("上下半均需选择 1 位主力与 3 位培养团员")
+    normalized = normalize_abyss_config(acc.client.account_state or {}, scene_id, waves,
+                                        now=game_clock.now_ms(acc.client) / 1000)
+    if repeat:
+        normalized.update(mode="repeat", repeatCount=repeat_count, stopWhenAffinityMaxed=stop_when_affinity_maxed)
+    elif auto_advance is True:
+        normalized["autoAdvance"] = True
+    return normalized
+
+
+def _save_abyss_config(acc, normalized):
+    key = "abyss_repeat" if normalized.get("mode") == "repeat" else "abyss_auto"
+    acc.params = {**acc.params, key: normalized}
+    config.save_account(acc.email, toggles=acc.toggles, params=acc.params)
+    acc.notify_config_changed()
+
+
 def abyss_options(account: str) -> dict:
     """Return current stage effects, warehouse roles, and saved team config."""
     acc = _require(account)
     state = acc.client.account_state or {}
-    heroes = []
-    for hero in abyss_role_briefs(state):
-        hero = dict(hero)
-        hero["avatar"] = avatar_url(hero.get("staticId"))
-        hero["grade"] = GRADE_BY_IMPRINT.get(int(hero.get("imprint") or 0), "")
-        heroes.append(hero)
+    heroes = abyss_role_briefs(state)
+    _add_role_display_data(state, heroes)
     saved = acc.params.get("abyss_auto") or {}
     # Return only the normalized, user-editable fields; old malformed records are
     # ignored so a stale config cannot break opening the options panel.
     try:
-        selected = normalize_abyss_config(state, saved.get("sceneId"), saved.get("waves"))
+        game_now = game_clock.now_ms(acc.client) / 1000
+        selected = normalize_abyss_config(state, saved.get("sceneId"), saved.get("waves"), now=game_now)
     except Exception:
         selected = {"sceneId": "", "waves": {"upper": [None] * 4, "lower": [None] * 4}}
     selected["autoAdvance"] = saved.get("autoAdvance") is True
+    repeat = acc.params.get("abyss_repeat")
+    if not isinstance(repeat, dict):
+        repeat = {}
+    count = repeat.get("repeatCount")
+    if type(count) is not int or count < 1:
+        count = ABYSS_DEFAULT_REPEAT_COUNT
+    stop_when_maxed = repeat.get("stopWhenAffinityMaxed") is not False
+    try:
+        selected_repeat = _abyss_config(acc, _ABYSS_FIRST_SCENE, repeat.get("waves"), False, True, count, stop_when_maxed)
+    except GameError:
+        selected_repeat = {"sceneId": _ABYSS_FIRST_SCENE, "waves": {"upper": [None] * 4, "lower": [None] * 4},
+                           "mode": "repeat", "repeatCount": count, "stopWhenAffinityMaxed": stop_when_maxed}
     return {
-        "scenes": [{**scene, "effects": abyss_scene_effects(state, scene["id"])}
-                   for scene in abyss_scenes(state)],
+        "scenes": [{**scene, "effects": abyss_scene_effects(state, scene["id"], now=game_now)}
+                   for scene in abyss_scenes(state, now=game_now)],
         "heroes": heroes,
         "roles": heroes,
         "teams": [],
         "config": selected,
+        "repeatConfig": selected_repeat,
         "stateRevision": acc.state_revision,
         "stateSyncedAt": acc.state_synced_at,
         "stateSyncError": acc.state_sync_error,
     }
 
 
-def abyss_set(account: str, scene_id, waves, auto_advance: bool = False) -> dict:
+def abyss_set(account: str, scene_id, waves, auto_advance: bool = False, *, repeat=False,
+              repeat_count=ABYSS_DEFAULT_REPEAT_COUNT, stop_when_affinity_maxed=True) -> dict:
     """Validate and persist the two-wave Abyss picker configuration."""
     acc = _require(account)
     try:
-        normalized = normalize_abyss_config(acc.client.account_state or {}, scene_id, waves)
+        normalized = _abyss_config(acc, scene_id, waves, auto_advance, repeat, repeat_count, stop_when_affinity_maxed)
     except GameError as error:
         raise ApiError(400, str(error)) from error
-    if auto_advance is True:
-        normalized["autoAdvance"] = True
-    acc.params = {**acc.params, "abyss_auto": normalized}
-    config.save_account(acc.email, toggles=acc.toggles, params=acc.params)
-    acc.notify_config_changed()
+    _save_abyss_config(acc, normalized)
     return {"ok": True, "config": normalized}
 
 
 _abyss_sessions_lock = threading.Lock()
 _abyss_sessions: dict[str, threading.Event] = {}
 _abyss_progress: dict[str, dict] = {}
+_abyss_repeat_state: dict[str, dict] = {}
 
 
 def _abyss_snapshot(account: str) -> dict:
     # Reading progress must not wait on the account lock held by the battle.
     with _abyss_sessions_lock:
-        return {"running": account in _abyss_sessions, "progress": _abyss_progress.get(account)}
+        return {"running": account in _abyss_sessions, "progress": _abyss_progress.get(account),
+                **_abyss_repeat_state.get(account, {})}
 
 
 def _abyss_member_brief(member: dict) -> dict:
@@ -1272,15 +1729,96 @@ def abyss_rewards(account: str) -> dict:
     return {**result, **_status_snapshot(acc)}
 
 
-def abyss_run(account: str, scene_id, waves, auto_advance: bool = False) -> dict:
+def _abyss_training_status(state, waves):
+    roles = {_instance_id(role): role for role in state.get("RoleDataContainer", {}).get("Roles", [])}
+    contacts = _role_contacts(state)
+    members = []
+    maxed = 0
+    for side in ("upper", "lower"):
+        for slot, role_id in enumerate(waves[side]):
+            role = roles.get(role_id)
+            if not role:
+                raise GameError("配队团员已不在仓库")
+            sid = role.get("StaticID")
+            level, star = role.get("LV"), role.get("Star")
+            if not sid:
+                raise GameError("配队团员资料不完整，请刷新账号")
+            cap = star * 10 if type(star) is int and 1 <= star <= 6 else None
+            intimacy = _role_intimacy(contacts.get(sid, {}))
+            members.append({"roleId": role_id, "level": level, "maxLevel": cap, "intimacy": intimacy})
+            if slot > 0 and not intimacy["next"]:
+                maxed += 1
+    return {"members": members, "maxedTargets": maxed}
+
+
+def _run_abyss_repeat(acc, normalized, cancel_event, on_progress):
+    completed = 0
+    total_battle_seconds = 0.0
+    avg_battle_seconds = None
+    error_detail = ""
+    maxed = 0
+    repeat_count = normalized["repeatCount"]
+    stop_when_maxed = normalized["stopWhenAffinityMaxed"]
+
+    def current_status():
+        status = _abyss_training_status(acc.client.account_state or {}, normalized["waves"])
+        with _abyss_sessions_lock:
+            _abyss_repeat_state[acc.email].update(status, completed=completed, avgBattleSeconds=avg_battle_seconds)
+            _abyss_progress.pop(acc.email, None)
+        return status["maxedTargets"]
+
+    while completed < repeat_count and not (stop_when_maxed and maxed == 6):
+        if completed and cancel_event.wait(config.request_delay_seconds()):
+            error_detail = "已中止"
+            break
+        try:
+            with acc.lock, resources.pin():
+                if cancel_event.is_set():
+                    error_detail = "已中止"
+                    break
+                if accounts.get(acc.email) is not acc:
+                    error_detail = "账号已下线或重新登录"
+                    break
+                maxed = current_status()
+                if stop_when_maxed and maxed == 6:
+                    break
+                # Another task may change the warehouse or a schedule between rounds.
+                battle = normalize_abyss_config(acc.client.account_state or {}, _ABYSS_FIRST_SCENE,
+                                                normalized["waves"], now=game_clock.now_ms(acc.client) / 1000)
+                started_at = time.monotonic()
+                result = run_task(acc.client, "abyss_auto", {**battle, "_cancel_event": cancel_event,
+                                                             "_on_progress": on_progress})
+                if not result.get("ok"):
+                    error_detail = result.get("detail") or "挑战失败"
+                    break
+                if not result.get("confirmed"):
+                    error_detail = "未收到本场第一关的奖励结算"
+                    break
+                completed += 1
+                total_battle_seconds += time.monotonic() - started_at
+                avg_battle_seconds = total_battle_seconds / completed
+                maxed = current_status()
+        except (GameError, GameMessage) as error:
+            error_detail = str(error) or type(error).__name__
+            break
+        except Exception as error:
+            log.exception("深渊第一关重复战斗中断，已完成 %d 场", completed)
+            error_detail = str(error) or type(error).__name__
+            break
+    reason = error_detail or ("6 位培养团员亲密度均已达上限" if stop_when_maxed and maxed == 6 else "已达到设定次数")
+    return {"ok": not error_detail, "detail": f"第一关已完成 {completed}/{repeat_count} 场，{reason}",
+            "completed": completed, "repeatCount": repeat_count, "maxedTargets": maxed,
+            "avgBattleSeconds": avg_battle_seconds}
+
+
+def abyss_run(account: str, scene_id, waves, auto_advance: bool = False, *, repeat=False,
+              repeat_count=ABYSS_DEFAULT_REPEAT_COUNT, stop_when_affinity_maxed=True) -> dict:
     """Persist a configuration and execute one Abyss battle or stage sequence."""
     acc = _require(account)
     try:
-        normalized = normalize_abyss_config(acc.client.account_state or {}, scene_id, waves)
+        normalized = _abyss_config(acc, scene_id, waves, auto_advance, repeat, repeat_count, stop_when_affinity_maxed)
     except GameError as error:
         raise ApiError(400, str(error)) from error
-    if auto_advance is True:
-        normalized["autoAdvance"] = True
     cancel_event = threading.Event()
     from .maintenance import service as maintenance_service
     maintenance_service.track_event(cancel_event)
@@ -1289,6 +1827,9 @@ def abyss_run(account: str, scene_id, waves, auto_advance: bool = False) -> dict
             raise ApiError(409, "当前账号已有深渊战斗正在运行")
         _abyss_sessions[acc.email] = cancel_event
         _abyss_progress.pop(acc.email, None)
+        if repeat:
+            _abyss_repeat_state[acc.email] = {"mode": "repeat", "completed": 0, "repeatCount": repeat_count,
+                                              "stopWhenAffinityMaxed": stop_when_affinity_maxed, "avgBattleSeconds": None}
 
     def on_progress(snapshot):
         progress = _battle_progress_brief(snapshot)
@@ -1297,14 +1838,15 @@ def abyss_run(account: str, scene_id, waves, auto_advance: bool = False) -> dict
                 _abyss_progress[acc.email] = progress
 
     try:
-        acc.params = {**acc.params, "abyss_auto": normalized}
-        config.save_account(acc.email, toggles=acc.toggles, params=acc.params)
-        acc.notify_config_changed()
-        with acc.lock, resources.pin():
-            if cancel_event.is_set():
-                raise GameError("深渊战斗已中止，未自动重新开战")
-            result = run_task(acc.client, "abyss_auto", {**normalized, "_cancel_event": cancel_event,
-                                                       "_on_progress": on_progress})
+        _save_abyss_config(acc, normalized)
+        if repeat:
+            result = _run_abyss_repeat(acc, normalized, cancel_event, on_progress)
+        else:
+            with acc.lock, resources.pin():
+                if cancel_event.is_set():
+                    raise GameError("深渊战斗已中止，未自动重新开战")
+                result = run_task(acc.client, "abyss_auto", {**normalized, "_cancel_event": cancel_event,
+                                                           "_on_progress": on_progress})
     except GameError as error:
         raise ApiError(400, str(error)) from error
     finally:
@@ -1312,6 +1854,7 @@ def abyss_run(account: str, scene_id, waves, auto_advance: bool = False) -> dict
             if _abyss_sessions.get(acc.email) is cancel_event:
                 del _abyss_sessions[acc.email]
                 _abyss_progress.pop(acc.email, None)
+                _abyss_repeat_state.pop(acc.email, None)
     # Keep the standard task result shape so the existing log renderer can show
     # ``lines``/``detail`` directly while retaining the normalized config for
     # callers that need to inspect it.
@@ -1571,6 +2114,8 @@ def _dev_call_locked(c, route: str, data: dict, use_auth: bool) -> dict:
         apply_items = getattr(c, "_apply_now_items", None)
         if callable(apply_items):
             apply_items(out["json"])
+        if route == "TeamSettingHandler.SaveTeamSetting":
+            c._apply_saved_team(out["json"])
     update_history = getattr(c, "update_request_history", None)
     if callable(update_history):
         update_history(

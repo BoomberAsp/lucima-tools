@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from . import runtime_data as resources
+from . import runtime_data as resources, game_clock, game_data
 
 import inspect
 import json
@@ -22,6 +22,9 @@ from typing import Callable
 
 from .game_client import GameClient, GameError, GameMessage, TaskDeferred
 from .voting import status as voting_status, task as task_activity_vote
+from .anniversary import status as anniversary_status, task as task_anniversary
+from .chip_craft import task as task_chip_craft
+from .activity_store import status as activity_store_status, task as task_activity_store
 
 
 class UnknownEquipmentError(Exception):
@@ -147,7 +150,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
         previous = c.account_state.get("MonthSignInData") if isinstance(c.account_state, dict) else None
         previous_day = previous.get("NowDay") if isinstance(previous, dict) else None
         previous_time = _ms(previous.get("LastSignInTime")) if isinstance(previous, dict) else None
-        if _signin_is_today(previous_time, _signin_now_ms(c.account_state or {}, runtime)):
+        if _signin_is_today(previous_time, game_clock.now_ms(c)):
             runtime["calendarCheckedRevision"] = revision
             raw["calendar"] = {"skipped": True, "NowDay": previous_day}
             details.append("今日已完成月历签到")
@@ -168,7 +171,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
             except Exception as error:
                 errors.append(f"月历签到失败：{error}")
             else:
-                _sync_signin_time(runtime, res)
+                game_clock.sync(c, res)
                 runtime["calendarCheckedRevision"] = revision
                 runtime["pendingMailRevision"] = revision
                 raw["calendar"] = res
@@ -193,7 +196,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
         except Exception as error:
             errors.append(f"月卡日奖励查询失败：{error}")
         else:
-            _sync_signin_time(runtime, res)
+            game_clock.sync(c, res)
             runtime["statusCheckedRevision"] = revision
             raw["accountStatus"] = res
             if res.get("HasMail"):
@@ -427,28 +430,6 @@ _ACTIVITY_SIGNIN_DATES = ("CreateTime", "LastLoginTime", "LastSignInTime", "Last
 _ACTIVITY_SIGNIN_DAYS = 7  # catalog 115657 的全部 65 种签到均为 7 天。
 
 
-def _sync_signin_time(runtime: dict, response: dict) -> None:
-    try:
-        server_ms = int(float(response["Utc"]) * 1000)
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return
-    runtime["serverTimeMs"] = server_ms
-    runtime["serverTimeSyncedAtMs"] = int(time.time() * 1000)
-    runtime["serverTimeLoginRevision"] = runtime.get("loginRevision", 1)
-
-
-def _signin_now_ms(state: dict, runtime: dict) -> int:
-    now_ms = int(time.time() * 1000)
-    revision = runtime.get("loginRevision", 1)
-    if (runtime.get("serverTimeLoginRevision") == revision
-            and runtime.get("serverTimeMs") is not None and runtime.get("serverTimeSyncedAtMs") is not None):
-        return runtime["serverTimeMs"] + now_ms - runtime["serverTimeSyncedAtMs"]
-    try:
-        return int(float(state["Utc"]) * 1000) + now_ms - runtime["stateSyncedAtMs"]
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return now_ms
-
-
 def _signin_is_today(value, now_ms: int) -> bool:
     stamp = _ms(value)
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
@@ -499,7 +480,7 @@ def _task_activity_signins(c: GameClient, runtime: dict) -> dict:
             if day >= _ACTIVITY_SIGNIN_DAYS:
                 completed[key] = revision
                 continue
-            if _signin_is_today(record.get("LastSignInTime"), _signin_now_ms(state, runtime)):
+            if _signin_is_today(record.get("LastSignInTime"), game_clock.now_ms(c)):
                 completed[key] = revision
                 continue
             data = {"_id": key, "SignInDay": day, "ActivityID": activity}
@@ -526,7 +507,7 @@ def _task_activity_signins(c: GameClient, runtime: dict) -> dict:
             updated = {field: deepcopy(response[field])
                        for field in ("_id", "SignInDay", "ActivityID", *_ACTIVITY_SIGNIN_DATES)}
             records[index] = updated
-            _sync_signin_time(runtime, response)
+            game_clock.sync(c, response)
             completed[key] = revision
             runtime["pendingMailRevision"] = revision
             advanced = response["SignInDay"] > record["SignInDay"]
@@ -546,17 +527,17 @@ def _task_activity_signins(c: GameClient, runtime: dict) -> dict:
 
 
 def _mail_id(m: dict):
-    v = m.get("_id")
-    return v.get("$oid") if isinstance(v, dict) else v
+    value = _oid(m.get("_id"))
+    return value if isinstance(value, str) else None
 
 
-def _expiry_ms(m: dict):
-    e = m.get("ExpiryTime")
-    return e.get("$date") if isinstance(e, dict) else e
+def _mail_sent_ms(mail: dict):
+    sent = _ms(mail.get("SentTime"))
+    return sent if isinstance(sent, (int, float)) else 0
 
 
 MEAL_TIMEZONE = timezone(timedelta(hours=8))
-MEAL_BOUNDARY_GRACE_MS = 60_000  # 08/20 点后留一分钟，避开客户端/服务器时差及餐次边界。
+MEAL_BOUNDARY_GRACE_MS = game_clock.TASK_BOUNDARY_GRACE_MS
 TASK_RETRY_MS = 5 * 60_000
 MEAL_RETRY_MS = TASK_RETRY_MS
 
@@ -583,56 +564,83 @@ def _meal_sent_in_window(state: dict, start_ms: int, end_ms: int) -> bool:
 
 
 def send_meal_status(state: dict, runtime: dict | None = None,
-                     now_ms: int | None = None) -> dict:
+                     now_ms: int | None = None, *, local_now_ms: int | None = None) -> dict:
     """纯读取的餐食档期，供任务、调度、界面倒计时共用。
 
     上午跟随账号快照刷新；新登录、重新开启开关或手动刷新可立即检查当前餐次。
-    夜间体力独立排在 20:01，不等下一次快照。查询失败只重试确认邮件。
+    夜间体力独立排在 20:00:05，不等下一次快照。查询失败只重试确认邮件。
     """
     runtime = runtime or {}
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    offset = 0 if local_now_ms is None else int(local_now_ms) - now_ms
     _meal_id, start_ms, end_ms = _meal_window(now_ms)
     confirming = runtime.get("pendingMailWindowMs") == start_ms
     delivered = (_meal_sent_in_window(state or {}, start_ms, end_ms)
                  or runtime.get("confirmedWindowMs") == start_ms)
-    check_after = runtime.get("checkAfterMs", now_ms)
+    check_after = runtime.get("checkAfterMs", now_ms + offset) - offset
     fresh_check = _meal_window(int(check_after))[1] == start_ms
 
     current = datetime.fromtimestamp(now_ms / 1000, MEAL_TIMEZONE)
     morning = current.replace(hour=8, minute=10, second=0, microsecond=0)
     if current >= morning:
         morning += timedelta(days=1)
-    refresh_ms = runtime.get("stateRefreshAtMs") or int(morning.timestamp() * 1000)
-    dinner = current.replace(hour=20, minute=1, second=0, microsecond=0)
+    refresh_ms = ((runtime["stateRefreshAtMs"] - offset) if runtime.get("stateRefreshAtMs")
+                  else int(morning.timestamp() * 1000))
+    dinner = current.replace(hour=20, minute=0, second=0, microsecond=0)
+    dinner += timedelta(milliseconds=MEAL_BOUNDARY_GRACE_MS)
     if current >= dinner:
         dinner += timedelta(days=1)
     next_dinner_ms = int(dinner.timestamp() * 1000)
 
-    retry_ms = ((runtime.get("nextRetryMs") or 0)
+    retry_ms = ((runtime["nextRetryMs"] - offset if runtime.get("nextRetryMs") else 0)
                 if runtime.get("retryWindowMs") == start_ms else 0)
     if confirming or (not delivered and (_meal_id == "Dinner" or fresh_check)):
         next_ms = max(start_ms + MEAL_BOUNDARY_GRACE_MS, retry_ms)
     else:
         # 当前时段已投递，或日间体力尚待今日快照。调度器会先刷新快照，再执行本任务。
         next_ms = min(refresh_ms, next_dinner_ms)
-    return {"nextMs": next_ms, "ready": now_ms >= next_ms,
+    return {"nextMs": next_ms + offset, "ready": now_ms >= next_ms,
             "confirming": confirming, "retrying": retry_ms > now_ms}
 
 
-def _query_mail(c: GameClient) -> list[dict]:
-    """查询并合并最新邮件缓存，不领取奖励；沿用登录窗口最老邮件作为游标。"""
+def _cached_mails(state: dict) -> dict:
+    container = state.get("MailContainer") or {}
+    return {mid: mail for mail in container.get("Mails") or []
+            if isinstance(mail, dict) and (mid := _mail_id(mail))}
+
+
+def _query_mail(c: GameClient, *, incremental: bool = False) -> list[dict]:
+    """合并邮箱。自动收件用最新游标，手动和奖励确认保留较宽的查询窗口。"""
     state = c.account_state
-    container = state.setdefault("MailContainer", {})
-    window = [mail for mail in (container.get("Mails") or []) if isinstance(mail, dict)]
-    by_id = {_mail_id(mail): mail for mail in window if _mail_id(mail)}
-    oldest = min(window, key=lambda mail: _ms(mail.get("SentTime")) or 0) if window else None
-    cursor = (_mail_id(oldest) or "") if oldest else ""
+    by_id = _cached_mails(state)
+    recovery = getattr(c, "_mail_recovery_ids", set())
+    choose = max if incremental and not recovery else min
+    cursor = choose(by_id, key=lambda mid: (_mail_sent_ms(by_id[mid]), mid), default="")
+    hint = getattr(c, "_mail_hint", None)
     response = c.call("MailHandler.QueryNewestMails", c._auth_data({"MailID": cursor}))
+    if not isinstance(response, dict) or not (
+        isinstance(response.get("Mails"), list) or (response.get("Mails") is None and "Utc" in response)
+    ):
+        raise GameError("邮箱查询响应异常")
     for mail in response.get("Mails") or []:
-        if isinstance(mail, dict) and _mail_id(mail):
-            by_id[_mail_id(mail)] = mail
-    container["Mails"] = list(by_id.values())
-    return container["Mails"]
+        if not isinstance(mail, dict) or not (mid := _mail_id(mail)):
+            continue
+        current = by_id.get(mid, {})
+        by_id[mid] = {**current, **mail}
+        if current.get("IsReceived"):
+            by_id[mid]["IsReceived"] = True
+        if isinstance(mail.get("IsReceived"), bool):
+            recovery.discard(mid)
+    mails = list(by_id.values())
+    state["MailContainer"] = {**(state.get("MailContainer") or {}), "Mails": mails}
+    c._mail_revision = getattr(c, "_mail_revision", 0) + 1
+    c._mail_query_due_ms = int(time.time() * 1000) + random.randint(21 * 60_000, 30 * 60_000)
+    if getattr(c, "_mail_hint", None) is hint:
+        c._mail_hint = None
+    callback = getattr(c, "mail_update_callback", None)
+    if callable(callback):
+        callback()
+    return mails
 
 
 def _meal_mail_matches(mail: dict, meal_id: str, start_ms: int, end_ms: int) -> bool:
@@ -649,8 +657,9 @@ def task_send_meal(c: GameClient, params: dict | None = None,
                    runtime: dict | None = None) -> dict:
     """投递当前餐次的 50 体力并查询邮件确认，不领取邮件，不处理月卡。"""
     runtime = runtime if runtime is not None else {}
-    now_ms = int(time.time() * 1000)
-    status = send_meal_status(c.account_state or {}, runtime, now_ms)
+    now_ms = game_clock.now_ms(c)
+    status = send_meal_status(c.account_state or {}, runtime, now_ms,
+                              local_now_ms=int(time.time() * 1000))
     if not status["ready"]:
         return {"ok": True, "skipped": True, "detail": "未到每日体力检查时间"}
     meal_id, start_ms, end_ms = _meal_window(now_ms)
@@ -698,62 +707,201 @@ def task_send_meal(c: GameClient, params: dict | None = None,
             "raw": {"meal": meal_id, "mailId": _mail_id(match)}}
 
 
-def task_claim_mail(c: GameClient) -> dict:
-    """一键领取所有未领且未过期的邮件。
-
-    两个坑（均已实测确认）：
-    1. 登录响应的 MailContainer 只是"最近若干封"的窗口(实测约36封)，不是全量。
-       真正的全量要靠 QueryNewestMails —— 它返回"比游标 MailID 更新的所有邮件"。
-       传空 MailID 取不到全量；必须传一个足够老的邮件 id 当游标才能拉全。
-    2. 原生 ReceivedMails 若列表含任一过期邮件，整批被拒(Error_MailExpiry)导致漏领，
-       故领取前剔除已过期邮件。
-    """
-    import time
-    now_ms = time.time() * 1000
-
+def mail_claim_options(params: dict | None = None) -> dict:
+    params = params if isinstance(params, dict) else {}
     try:
-        mails = _query_mail(c)
-    except GameMessage:
-        mails = (c.account_state or {}).get("MailContainer", {}).get("Mails") or []
-    by_id = {_mail_id(mail): mail for mail in mails if _mail_id(mail)}
+        hours = int(params.get("expiryHours", 8))
+    except (TypeError, ValueError, OverflowError):
+        hours = 8
+    return {"reserveStamina": params.get("reserveStamina") is True,
+            "expiryHours": max(1, min(999, hours))}
 
-    # 未领 + 未过期
-    valid, expired = [], 0
-    for mid, m in by_id.items():
+
+def mailbox_snapshot(c: GameClient) -> dict:
+    """Display unreceived mail still within its validity period."""
+    revision = getattr(c, "_mail_revision", 0)
+    now = game_clock.now_ms(c)
+    local_now = int(time.time() * 1000)
+    message_keys = game_data.mail_message_keys()
+    rows = []
+    for mid, mail in _cached_mails(c.account_state or {}).items():
+        if mail.get("IsReceived"):
+            continue
+        expiry = _ms(mail.get("ExpiryTime"))
+        if isinstance(expiry, (int, float)) and math.isfinite(expiry):
+            if expiry <= now:
+                continue
+        else:
+            expiry = None
+        sid = str(mail.get("StaticID") or "")
+        message = _localized_text(message_keys.get(sid, f"T_Mail_Message_{sid}"))
+        if message:
+            args = mail.get("MessageArgs") or []
+            for index, arg in enumerate(args):
+                message = message.replace("{" + str(index) + "}", str(arg))
+        else:
+            message = sid or "邮件"
+        items = {}
+        _collect_drop(mail, items)
+        rows.append({
+            "id": mid, "message": message,
+            "sentMs": _mail_sent_ms(mail),
+            "expiryMs": int(expiry + local_now - now) if expiry is not None else None,
+            "items": [{"id": str(item), "name": item_name(item), "count": count}
+                      for item, count in items.items()],
+        })
+    rows.sort(key=lambda row: (-row["sentMs"], row["id"]))
+    return {"revision": revision, "mails": rows}
+
+
+def _claimable_mails(c: GameClient, now_ms: int, params: dict | None = None) -> tuple[dict, int, int, int | None]:
+    recovery = getattr(c, "_mail_recovery_ids", set())
+    options = mail_claim_options(params)
+    valid, expired = {}, 0
+    reserved, next_claim = 0, None
+    for mid, m in _cached_mails(c.account_state or {}).items():
         if m.get("IsReceived"):
             continue
-        exp = _expiry_ms(m)
-        if exp is not None and exp <= now_ms:
+        exp = _ms(m.get("ExpiryTime"))
+        if isinstance(exp, (int, float)) and math.isfinite(exp) and exp <= now_ms:
             expired += 1
             continue
-        valid.append(mid)
+        if mid in recovery:
+            continue
+        if options["reserveStamina"]:
+            items = (m.get("DropResult") or {}).get("Items") or []
+            contains_stamina = any(
+                str((row.get("Item") or {}).get("StaticID")) == "3"
+                for row in items if isinstance(row, dict)
+            )
+            if contains_stamina:
+                if not isinstance(exp, (int, float)) or not math.isfinite(exp):
+                    reserved += 1
+                    continue
+                claim_at = int(exp) - options["expiryHours"] * 3600_000
+                if claim_at > now_ms:
+                    reserved += 1
+                    next_claim = claim_at if next_claim is None else min(next_claim, claim_at)
+                    continue
+        if m.get("ExpiryTime") is not None and (
+                not isinstance(exp, (int, float)) or not math.isfinite(exp)):
+            continue
+        valid[mid] = m
+    return valid, expired, reserved, next_claim
 
+
+def _claim_cached_mails(c: GameClient, params: dict | None = None) -> dict:
+    valid, expired, _reserved, _next_claim = _claimable_mails(c, game_clock.now_ms(c), params)
     if not valid:
         tail = f"（{expired} 封已过期跳过）" if expired else ""
-        return {"ok": True, "detail": f"没有可领取的邮件{tail}", "raw": {"expired": expired}}
+        return {"ok": True, "skipped": True, "detail": f"没有可领取的邮件{tail}", "raw": {"expired": expired}}
+
+    def require_sync(ids):
+        c._mail_recovery_ids = getattr(c, "_mail_recovery_ids", set()) | set(ids)
+        c._mail_query_due_ms = 0
+        callback = getattr(c, "mail_update_callback", None)
+        if callable(callback):
+            callback()
 
     try:
-        res = c.call("MailHandler.ReceivedMails", c._auth_data({"MailIDList": valid}))
+        res = c.call("MailHandler.ReceivedMails", c._auth_data({"MailIDList": list(valid)}))
+    except TaskDeferred:
+        raise
     except GameMessage as msg:
+        require_sync(valid)
         return {"ok": False, "detail": f"领取失败：{msg.msg}", "raw": msg.msg}
+    except Exception as error:
+        require_sync(valid)
+        return {"ok": False, "detail": f"邮件领取未确认：{error}，将先同步邮箱"}
 
-    got = res.get("Results", [])
-    # 更新本地快照，避免同会话重复领取
-    for m in by_id.values():
-        if _mail_id(m) in valid:
-            m["IsReceived"] = True
-
-    # 汇总所有领到的物品
+    got = res.get("Results") if isinstance(res, dict) else None
+    confirmed = {}
     counter: dict = {}
-    for r in got:
-        _collect_drop(r.get("Mail", {}) or {}, counter)
-
-    lines = [f"领取了 {_fmt_items(counter)}"]
-    summary = f"共领取 {len(got)} 封邮件"
+    for result in got if isinstance(got, list) else []:
+        mail = result.get("Mail") if isinstance(result, dict) else None
+        if not isinstance(mail, dict) or mail.get("IsReceived") is not True:
+            continue
+        mid = _mail_id(mail)
+        if mid not in valid or mid in confirmed:
+            continue
+        valid[mid].update(mail)
+        confirmed[mid] = result
+        _collect_drop(valid[mid], counter)
+    if confirmed:
+        c._mail_revision = getattr(c, "_mail_revision", 0) + 1
+    missing = valid.keys() - confirmed.keys()
+    if missing:
+        require_sync(missing)
+    lines = [f"领取了 {_fmt_items(counter)}"] if counter else []
+    summary = f"共领取 {len(confirmed)} 封邮件"
     if expired:
         summary += f"，跳过 {expired} 封已过期"
+    if missing:
+        summary += f"，另有 {len(missing)} 封领取未确认，将先同步邮箱"
     lines.append(summary)
-    return {"ok": True, "detail": summary, "lines": lines, "raw": got}
+    return {"ok": not missing, "detail": summary, "lines": lines, "raw": list(confirmed.values())}
+
+
+def task_claim_mail(c: GameClient) -> dict:
+    """手动一键领取，先用较宽的窗口补齐登录快照。"""
+    try:
+        _query_mail(c)
+    except GameMessage:
+        pass
+    return _claim_cached_mails(c)
+
+
+def auto_mail_status(c: GameClient, now_ms: int, server_now_ms: int, params: dict | None = None) -> dict:
+    hint = getattr(c, "_mail_hint", None)
+    due = getattr(c, "_mail_query_due_ms", 0)
+    if hint:
+        due = min(due, hint[0])
+    valid, _expired, reserved, next_claim = _claimable_mails(c, server_now_ms, params)
+    if next_claim is not None:
+        due = min(due, now_ms + next_claim - server_now_ms)
+    if valid:
+        due = now_ms
+    return {"ready": due <= now_ms, "nextMs": max(due, now_ms), "reservedCount": reserved}
+
+
+def task_auto_claim_mail(c: GameClient, params: dict | None = None) -> dict:
+    enabled = getattr(c, "auto_mail_enabled", lambda: True)
+    current_params = getattr(c, "auto_mail_params", lambda: params)
+    now_ms = int(time.time() * 1000)
+    hint = getattr(c, "_mail_hint", None)
+    query_due = now_ms >= getattr(c, "_mail_query_due_ms", 0) or (hint and now_ms >= hint[0])
+    recovery = bool(getattr(c, "_mail_recovery_ids", None))
+    result = {"ok": True, "skipped": True}
+    if not enabled():
+        return result
+    if not recovery or not query_due:
+        result = _claim_cached_mails(c, current_params())
+        if not result["ok"]:
+            return result
+    if not query_due or not enabled():
+        return result
+    try:
+        _query_mail(c, incremental=True)
+    except TaskDeferred:
+        if not result.get("skipped"):
+            return result
+        raise
+    except Exception as error:
+        detail = f"邮件查询失败：{error}"
+        return {"ok": False, "detail": detail, "lines": [*result.get("lines", []), detail]}
+    if not enabled():
+        return result
+    try:
+        after = _claim_cached_mails(c, current_params())
+    except TaskDeferred:
+        if not result.get("skipped"):
+            return result
+        raise
+    if result.get("skipped"):
+        return after
+    if after.get("skipped"):
+        return result
+    return {**after, "lines": [*result.get("lines", []), *after.get("lines", [])]}
 
 
 def _collect_items(items: list, counter: dict):
@@ -768,6 +916,7 @@ def _collect_items(items: list, counter: dict):
 
 # 动力转换两次领取之间的最短间隔（小时）。
 REACTOR_MIN_CLAIM_HOURS = 1
+REACTOR_GRACE_MS = game_clock.TASK_BOUNDARY_GRACE_MS
 
 
 def _ms(v):
@@ -778,22 +927,23 @@ def _ms(v):
 
 
 def task_reactor(c: GameClient) -> dict:
-    """动力转换（ArkReactor）：达到最短领取间隔后尝试领取。"""
+    """动力转换：按服务器时钟，达到最短领取间隔后再留 5 秒余量。"""
     reactor = (c.account_state or {}).get("ArkReactorData", {}) or {}
     last_ms = _ms(reactor.get("LastMoneyReceivedTime"))
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = game_clock.now_ms(c)
 
     if last_ms is not None:
         elapsed_h = (now_ms - last_ms) / 3600_000
-        if elapsed_h < REACTOR_MIN_CLAIM_HOURS:
-            remain = REACTOR_MIN_CLAIM_HOURS - elapsed_h
-            h = int(remain)
-            m = int((remain - h) * 60)
+        remaining_ms = reactor_next_ms(reactor) - now_ms
+        if remaining_ms > 0:
+            seconds = math.ceil(remaining_ms / 1000)
+            h, seconds = divmod(seconds, 3600)
+            m, seconds = divmod(seconds, 60)
             return {
                 "ok": True,
                 "skipped": True,
-                "lines": [f"领取间隔未到（距上次领取 {elapsed_h:.1f}h），还需约 {h} 小时 {m} 分，跳过"],
-                "detail": f"动力转换领取间隔未到，还需约 {h}h{m}m",
+                "lines": [f"动力转换尚未到领取时间（距上次领取 {elapsed_h:.1f}h），还需 {h} 小时 {m} 分 {seconds} 秒，跳过"],
+                "detail": f"动力转换还需 {h}h{m}m{seconds}s",
             }
 
     try:
@@ -815,7 +965,12 @@ def task_reactor(c: GameClient) -> dict:
     return {"ok": True, "lines": [line], "detail": line, "raw": res}
 
 
-# 生产中心三个定时产出：到点(NextCanReceive*Time)即领，无需额外等待。
+def reactor_next_ms(reactor: dict):
+    last_ms = _ms(reactor.get("LastMoneyReceivedTime"))
+    return last_ms + REACTOR_MIN_CLAIM_HOURS * 3600_000 + REACTOR_GRACE_MS if last_ms is not None else None
+
+
+# 生产中心三个定时产出：NextCanReceive*Time 后再留 5 秒余量。
 # (显示名, 计时字段, 领取route)
 STARFORCE_REWARDS = [
     ("成长药剂", "NextCanReceivePotionTime", "ArkStarForceLabHandler.RewardPotion"),
@@ -845,6 +1000,11 @@ def _starforce_next_ms(lab: dict, time_field: str):
     return next_ms
 
 
+def _starforce_claim_ms(lab: dict, time_field: str):
+    next_ms = _starforce_next_ms(lab, time_field)
+    return next_ms + game_clock.TASK_BOUNDARY_GRACE_MS if next_ms is not None else None
+
+
 def tesseract_charge_status(lab: dict, now_ms: int) -> dict:
     used = int(lab.get("TesseractChargeCount") or 0)
     charge = {"used": used, "max": TESSERACT_MAX_CHARGES,
@@ -860,19 +1020,20 @@ def tesseract_charge_status(lab: dict, now_ms: int) -> dict:
         charge["note"] = "已完成，等待领取"
     elif done_ms - now_ms <= TESSERACT_CHARGE_MS:
         charge["note"] = "剩余生产时间不超过24小时，等待领取"
-    elif max(now_ms, cooldown_ms + 1) >= done_ms - TESSERACT_CHARGE_MS:
+    elif max(now_ms, cooldown_ms + game_clock.TASK_BOUNDARY_GRACE_MS) >= done_ms - TESSERACT_CHARGE_MS:
         charge["note"] = "本周期无需再加速"
     else:
-        # CanChargeTesseract uses NowTime > NextCanChargeTime (strict).
-        charge.update(nextMs=cooldown_ms + 1, ready=now_ms > cooldown_ms)
+        # Keep the raw production deadline for the >24h limit; only pad cooldown.
+        next_ms = cooldown_ms + game_clock.TASK_BOUNDARY_GRACE_MS
+        charge.update(nextMs=next_ms, ready=now_ms >= next_ms)
     return charge
 
 
 def _make_starforce_task(display: str, time_field: str, route: str):
     def _task(c: GameClient) -> dict:
         lab = (c.account_state or {}).get("ArkStarForceLabData", {}) or {}
-        next_ms = _starforce_next_ms(lab, time_field)
-        now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+        next_ms = _starforce_claim_ms(lab, time_field)
+        now_ms = game_clock.now_ms(c)
 
         if next_ms is not None and now_ms < next_ms:
             return {
@@ -897,7 +1058,7 @@ def _make_starforce_task(display: str, time_field: str, route: str):
         new_lab = res.get("ArkStarForceLabData")
         if new_lab is not None and c.account_state is not None:
             c.account_state["ArkStarForceLabData"] = new_lab
-        new_next = _starforce_next_ms(new_lab or {}, time_field)
+        new_next = _starforce_claim_ms(new_lab or {}, time_field)
         nxt = f"（下次 {_fmt_clock(new_next)}）" if new_next else ""
         return {"ok": True, "lines": [f"领取了 {got}{nxt}"], "detail": f"领取了 {got}", "raw": res}
 
@@ -925,7 +1086,7 @@ def _charge_tesseract(c: GameClient) -> tuple[str, str]:
         "reject"  = 发了请求但被服务器拒（要让用户看见）
     """
     lab = (c.account_state or {}).get("ArkStarForceLabData", {}) or {}
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = game_clock.now_ms(c)
     status = tesseract_charge_status(lab, now_ms)
     used = status["used"]
     quota = f"{used}/{TESSERACT_MAX_CHARGES}"
@@ -955,7 +1116,7 @@ def _charge_tesseract(c: GameClient) -> tuple[str, str]:
 
 
 def task_tesseract(c: GameClient) -> dict:
-    """技能模块：到点即领；未到点则顺手加速（每周期 3 次、每次 -24h、间隔 24h）。
+    """技能模块：完成后留 5 秒再领；未到点则顺手加速（每周期 3 次、每次 -24h）。
 
     加速后按服务器返回的新状态重新检查领取时间。
     """
@@ -981,12 +1142,12 @@ def task_tesseract(c: GameClient) -> dict:
 
 
 # ============派遣任务（ArkHighCommand）============
-# 固定 4 人小队 + 固定任务槽循环：任务到点(FinishTime<=now) → RewardQuest 领 → 用同一批
+# 固定 4 人小队 + 固定任务槽循环：FinishTime 后留 5 秒 → RewardQuest 领 → 用同一批
 # DispatchedHeroIDs 立即 DispatchQuest 续派。体力(StaticID=3)不足时只领不续派。
 def task_dispatch(c: GameClient, params: dict | None = None) -> dict:
     hc = (c.account_state or {}).get("ArkHighCommandData", {}) or {}
     quests = hc.get("DispatchedQuests") or []
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = game_clock.now_ms(c)
     claim_only = bool((params or {}).get("claimOnly"))
 
     if not quests:
@@ -1007,7 +1168,7 @@ def task_dispatch(c: GameClient, params: dict | None = None) -> dict:
         finish_ms = _ms(q.get("FinishTime"))
         if not sid:
             continue
-        if finish_ms is not None and now_ms < finish_ms:
+        if finish_ms is not None and now_ms < finish_ms + game_clock.TASK_BOUNDARY_GRACE_MS:
             lines.append(f"{sid}：未完成（{_fmt_clock(finish_ms)} 完成），跳过")
             continue
 
@@ -1121,9 +1282,9 @@ BUY_TARGETS = [
 # 缺省 = 全部目标（与前端"未配置时全选"一致）。account 的 params 为空时用它。
 DEFAULT_SHOP_WANTED = [sid for t in BUY_TARGETS for sid in t["ids"]]
 
-# 装备品阶（ClassLV -> 名称）。0普通/1一般/2稀有/3史诗/4传说（与图鉴一致）。
+# 装备品阶（ClassLV，对应客户端装备筛选面板）。
 LEGENDARY_CLASSLV = 4
-CLASSLV_TIER = {0: "普通", 1: "一般", 2: "稀有", 3: "史诗", 4: "传说"}
+CLASSLV_TIER = {0: "一般", 1: "高级", 2: "稀有", 3: "史诗", 4: "传说"}
 
 # 部位（图鉴 slot 键）-> 中文
 SLOT_CN = {
@@ -1259,7 +1420,7 @@ def parse_equipment(equip: dict) -> dict:
     cl = equip.get("ClassLV")
     enhance = equip.get("Enhance")
     if enhance is None:
-        enhance = equip.get("EnhanceLevel", 0)
+        enhance = equip.get("EnhanceLevel", equip.get("LV", 0))
     try:
         enhance = max(0, int(round(float(enhance))))
     except (TypeError, ValueError):
@@ -1271,6 +1432,13 @@ def parse_equipment(equip: dict) -> dict:
     sid = equip.get("StaticID")
     ref = _equip_ref().get(sid or "", {})
     slot = ref.get("slot")
+    image = f"/assets/equip/{os.path.basename(ref['img'])}" if ref.get("img") else None
+    # Downloaded table snapshots may predate packaged images. Resolve only an
+    # exact local file; equipment level/slot still come from the pinned table.
+    if not image and isinstance(sid, str) and re.fullmatch(r"E\d{4}", sid):
+        root = Path(os.environ.get("ARK_ASSET_ROOT") or Path(__file__).resolve().parents[1])
+        if (root / "assets" / "equip" / f"{sid}.png").is_file():
+            image = f"/assets/equip/{sid}.png"
     # 名称优先用官方 loc（全中文），回退到 equip_ref（部分英文），再回退 staticID
     name = _item_names().get(sid or "") or ref.get("name") or sid
     return {
@@ -1279,7 +1447,7 @@ def parse_equipment(equip: dict) -> dict:
         "level": ref.get("level"),
         "slot": slot,
         "slotCN": SLOT_CN.get(slot, slot),
-        "img": f"/assets/equip/{os.path.basename(ref['img'])}" if ref.get("img") else None,
+        "img": image,
         "classLV": cl,
         "enhance": enhance,
         "tierName": CLASSLV_TIER.get(cl, f"品阶{cl}"),
@@ -2280,7 +2448,7 @@ def abyss_claim_rewards(c: GameClient) -> dict:
     return _claim_score_rewards(c, "虚构深渊", ABYSS_REWARD_QUEST_IDS, score_label="星数")
 
 
-def _abyss_scene_records(state: dict | None) -> dict[str, dict]:
+def _abyss_scene_records(state: dict | None, *, now=None) -> dict[str, dict]:
     """Select open stages, including a first attempt without a saved SceneData.
 
     Scene.PreScene names the required cleared stage. Missing SceneData uses the
@@ -2297,7 +2465,7 @@ def _abyss_scene_records(state: dict | None) -> dict[str, dict]:
     cleared = {sid for sid, scene in records.items()
                if isinstance(scene.get("Stars"), list) and scene["Stars"] and scene["Stars"][0]}
     tables = metadata()["tables"]
-    now = time.time()
+    now = time.time() if now is None else now
     result = {}
     for sid, definition in tables["Scene"].items():
         if not _ABYSS_BATTLE_RE.fullmatch(sid) or not tables["Fantasy"].get(sid):
@@ -2315,10 +2483,10 @@ def _abyss_scene_records(state: dict | None) -> dict[str, dict]:
     return result
 
 
-def abyss_scenes(state: dict | None) -> list[dict]:
+def abyss_scenes(state: dict | None, *, now=None) -> list[dict]:
     """Return current Fictional Abyss stages allowed by progress and activity."""
     result = []
-    for sid, scene in _abyss_scene_records(state).items():
+    for sid, scene in _abyss_scene_records(state, now=now).items():
         floor = int(_ABYSS_BATTLE_RE.fullmatch(sid).group(1))
         stars = scene.get("Stars")
         result.append({
@@ -2332,11 +2500,11 @@ def abyss_scenes(state: dict | None) -> list[dict]:
     return sorted(result, key=lambda scene: scene["floor"])
 
 
-def abyss_scene_effects(state: dict, scene_id: str) -> dict:
+def abyss_scene_effects(state: dict, scene_id: str, *, now=None) -> dict:
     """Describe the two waves using the same active Fantasy row as battle."""
     from .abyss_state import fantasy_config
 
-    fantasy = fantasy_config(scene_id, state)
+    fantasy = fantasy_config(scene_id, state, now=now)
     result = {}
     for index, wave in enumerate(("upper", "lower")):
         buffs = fantasy["Waves"][index].get("Buffs") or {}
@@ -2389,10 +2557,10 @@ def abyss_role_briefs(state: dict | None) -> list[dict]:
     return result
 
 
-def normalize_abyss_config(state: dict | None, scene_id, waves) -> dict:
+def normalize_abyss_config(state: dict | None, scene_id, waves, *, now=None) -> dict:
     """Validate and normalize the two-wave Abyss team configuration."""
     scene_id = str(scene_id or "").strip()
-    scene = next((s for s in abyss_scenes(state) if s["id"] == scene_id), None)
+    scene = next((s for s in abyss_scenes(state, now=now) if s["id"] == scene_id), None)
     if scene is None:
         raise GameError("请选择账号已解锁的虚构深渊关卡")
 
@@ -2553,22 +2721,21 @@ def task_abyss_auto(c: GameClient, params: dict | None = None) -> dict:
             if cancel is not None and cancel.is_set():
                 raise GameError("自动推关已中止")
             if index:
-                delay = config.get_request_delay_config()
-                seconds = (delay["ms"] / 1000 * random.uniform(1 - delay["jitter"] / 100,
-                                                              1 + delay["jitter"] / 100)
-                           if delay["enabled"] else 0)
+                seconds = config.request_delay_seconds()
                 if cancel is not None:
                     if cancel.wait(seconds):
                         raise GameError("自动推关已中止")
                 elif seconds:
                     time.sleep(seconds)
-            normalized = normalize_abyss_config(c.account_state or {}, scene_id, waves)
+            game_now = game_clock.now_ms(c) / 1000
+            normalized = normalize_abyss_config(c.account_state or {}, scene_id, waves, now=game_now)
             last_scene_id = scene_id
             last_result = run_abyss_battle(c, {**params, **normalized})
             if not last_result.get("ok"):
                 lines.append(f"{label}：战斗失败")
                 return finish(False, f"自动推关已停止：{label}挑战失败，已通关 {len(completed)} 关")
-            scene = next((row for row in abyss_scenes(c.account_state or {}) if row["id"] == scene_id), None)
+            scene = next((row for row in abyss_scenes(c.account_state or {}, now=game_now)
+                          if row["id"] == scene_id), None)
             if not scene or not scene["cleared"]:
                 raise GameError(f"未确认{label}的通关结算")
             completed.append(scene_id)
@@ -2582,8 +2749,8 @@ def task_abyss_auto(c: GameClient, params: dict | None = None) -> dict:
 
 # ============ 每日免费招募（常规招募的免费额度） ============
 # 常规招募档 = StoreRecordContainer 里 Store=="Summon" 且 StaticID=="NormalSummon"。
-# 该档有独立的 `FreeBuyCount`（与花契约的 `BuyCount` 分开计数）：实抓一次免费招募后
-# FreeBuyCount 0→1，且响应**没有 CostItems**（真的没花任何东西）。
+# 基础免费额度加上仍有效的 SummonTimes 状态，再减去 FreeBuyCount。
+# 免费批量请求每批最多 10 次；必须确认整批计数和零消耗才能继续。
 # ⚠️ 服务器不会因为"免费额度已用"而拒绝请求——额度用完再调同一个 route 就变成花
 # 招募契约抽。所以"是否免费"完全靠本地严格判定，判错就是直接扣道具。
 SUMMON_STORE_ID = "Summon"
@@ -2597,74 +2764,100 @@ def _summon_record(state: dict):
     return None
 
 
-def _fmt_roles(items: list) -> list:
-    """招募掉落里的团员（Drop.Items[].RoleData）-> ["3★ 某某", ...]。"""
-    out = []
-    for entry in items or []:
-        role = entry.get("RoleData")
-        if not isinstance(role, dict):
-            continue
-        sid = str(role.get("StaticID", ""))
-        star = role.get("Star")
-        out.append(f"{star}★ {item_name(sid)}" if star else item_name(sid))
-    return out
-
-
-def task_free_summon(c: GameClient) -> dict:
-    """每日免费招募：只在"免费额度未用"时抽一次，绝不动用招募契约。
-
-    严格判定链（任一不满足就不发请求）：
-      1. 快照里有 NormalSummon 档（查不到就报错暴露，不猜）
-      2. 该档 FreeBuyCount == 0
-    抽完由 game_client._apply_commodity_record 把响应的 CommodityRecord 回写缓存，
-    同一会话内 FreeBuyCount 立刻变 1，后台巡检不会再抽第二次。
-    """
-    state = c.account_state or {}
+def free_summon_status(state: dict, runtime: dict | None = None, *, now_ms=None) -> dict:
+    from . import gacha
+    entry = {"nextMs": None, "ready": False}
+    if (runtime or {}).get("pendingSnapshot") == id(state):
+        return {**entry, "blocked": "等待登录同步刷新", "waiting": "等待登录同步刷新"}
     rec = _summon_record(state)
     if rec is None:
-        return {
-            "ok": False,
-            "detail": "账号快照里找不到常规招募档位（Store=Summon / StaticID=NormalSummon），"
-                      "无法判断免费额度是否可用，已中止——请点刷新重新登录后再试",
-        }
-
-    free_used = int(rec.get("FreeBuyCount") or 0)
-    if free_used > 0:
-        return {
-            "ok": True, "skipped": True,
-            "lines": [f"今日免费招募已用（{free_used} 次），跳过"],
-            "detail": f"今日免费招募已用（{free_used} 次）",
-        }
-
-    # SelcetCostItemID：官方客户端的招募请求独有此字段（原文拼写如此，商店购买请求里
-    # 没有），照抄以与真实客户端对齐。空串 = 不指定用哪种货币结算。
-    payload = _buy_payload(c, rec, 1, {"SelcetCostItemID": ""})
+        return {**entry, "blocked": "账号快照里没有常规招募档位，请刷新后再试"}
     try:
-        res = c.call("StoreHandler.BuyCommodity", payload)
-    except GameMessage as m:
-        return {"ok": False, "detail": f"免费招募失败：{m.msg}", "raw": m.msg}
+        if not rec.get("_id") or isinstance(rec["_id"], dict) and not rec["_id"].get("$oid"):
+            raise GameError("常规招募记录标识未确认，请重新登录同步")
+        if "FreeBuyCount" not in rec:
+            raise GameError("免费招募已用次数未确认，请重新登录同步")
+        pool = gacha.catalog().get("pools", {}).get(NORMAL_SUMMON_SID)
+        if not pool:
+            raise GameError("常规招募资料缺失，请更新游戏数据")
+        quota = gacha.free_quota(state, pool, now_ms=now_ms)
+    except GameError as error:
+        return {**entry, "blocked": str(error)}
+    note = (f"免费招募 {quota['used']}/{quota['total']}，剩余 {quota['remaining']} 次"
+            if quota["remaining"] else f"今日免费额度已用尽（{quota['used']} 次）")
+    return {**entry, "ready": quota["remaining"] > 0, "note": note, **quota}
 
-    items = (res.get("Drop", {}) or {}).get("Items", [])
-    counter: dict = {}
-    _collect_items(items, counter)
-    parts = _fmt_roles(items)
-    if counter:
-        parts.append(_fmt_items(counter))
-    line = "免费招募：获得 " + ("、".join(parts) if parts else "（无掉落）")
 
-    mileage = (res.get("CommodityRecord") or {}).get("GuaranteedCount")
-    if mileage is not None:
-        line += f"，保底计数 {mileage}"
-
-    # 兜底告警：真免费时响应不该有 CostItems。有就说明判定链被绕过、真花了东西，
-    # 必须显著报出来（而不是当成正常成功），好让用户立刻发现并停用开关。
-    cost = res.get("CostItems") or []
-    if cost:
-        spent: dict = {}
-        _collect_items(cost, spent)
-        line += f" ⚠ 本次并非免费，消耗了 {_fmt_items(spent)}，请关闭该开关并反馈"
-        return {"ok": False, "lines": [line], "detail": line, "raw": res}
-    return {"ok": True, "lines": [line], "detail": line, "raw": res}
+def task_free_summon(c: GameClient, params=None, runtime: dict | None = None) -> dict:
+    """Use only confirmed free draws, in batches of at most ten."""
+    from . import config, gacha
+    if runtime is None:
+        runtime = getattr(c, "_free_summon_runtime", None)
+        if runtime is None:
+            runtime = c._free_summon_runtime = {}
+    lines, responses, completed = [], [], 0
+    while True:
+        state = c.account_state or {}
+        view = free_summon_status(state, runtime, now_ms=game_clock.now_ms(c))
+        if view.get("blocked"):
+            return {"ok": bool(view.get("waiting")), "skipped": bool(view.get("waiting")) and not completed,
+                    "detail": view["blocked"], "lines": lines, "raw": responses, "retryManaged": True}
+        if not view["ready"]:
+            detail = (lines[-1] if len(lines) == 1 else f"免费招募完成：共抽取 {completed} 次") if completed else view["note"]
+            return {"ok": True, "skipped": completed == 0, "detail": detail,
+                    "lines": lines, "raw": responses, "count": completed}
+        if completed:
+            delay = config.get_request_delay_config()
+            seconds = delay.get("ms", 0) / 1000 if delay.get("enabled") else 0
+            seconds *= random.uniform(1 - delay.get("jitter", 0) / 100, 1 + delay.get("jitter", 0) / 100)
+            if seconds:
+                time.sleep(seconds)
+                # A bonus may have expired while respecting request pacing.
+                view = free_summon_status(state, runtime, now_ms=game_clock.now_ms(c))
+                if not view["ready"]:
+                    continue
+        rec = deepcopy(_summon_record(state))
+        count = min(10, view["remaining"])
+        pool = gacha.catalog()["pools"][NORMAL_SUMMON_SID]
+        # The official spelling is SelcetCostItemID; an empty value leaves
+        # settlement to the server, so Count must never exceed the free quota.
+        payload = _buy_payload(c, rec, count, {"SelcetCostItemID": ""})
+        runtime["pendingSnapshot"] = id(state)
+        try:
+            res = c.call("StoreHandler.BuyCommodity", payload)
+        except (GameMessage, TaskDeferred) as error:
+            runtime.pop("pendingSnapshot", None)
+            if isinstance(error, TaskDeferred):
+                if not completed:
+                    raise
+                return {"ok": True, "deferred": True, "detail": f"已免费招募 {completed} 次，{error}",
+                        "lines": lines, "raw": responses}
+            return {"ok": False, "detail": f"免费招募失败：{error.msg}", "lines": lines,
+                    "raw": [*responses, error.msg]}
+        except Exception as error:
+            return {"ok": False, "detail": f"免费招募结果未确认：{error}，等待登录同步刷新",
+                    "lines": lines, "raw": responses, "retryManaged": True}
+        responses.append(res)
+        try:
+            found = gacha.settle_free(res, pool, rec, count)
+        except gacha.Unconfirmed as error:
+            return {"ok": False, "detail": f"{error}，等待登录同步刷新",
+                    "lines": lines, "raw": responses, "retryManaged": True}
+        gacha.record_confirmed_draws(c, pool, res, found)
+        c._apply_commodity_record(res)
+        game_clock.sync(c, res)
+        runtime.pop("pendingSnapshot", None)
+        completed += count
+        parts = [gacha.result_label(row) for row in found]
+        counter = {}
+        _collect_items((res.get("Drop") or {}).get("Items", []), counter)
+        if counter:
+            parts.append(_fmt_items(counter))
+        line = f"免费招募（{count} 次）：获得 " + "、".join(parts)
+        mileage = res["CommodityRecord"].get("GuaranteedCount")
+        if mileage is not None:
+            line += f"，保底计数 {mileage}"
+        lines.append(line)
 
 
 # ============ 讨伐扫荡 ============
@@ -2844,18 +3037,31 @@ def _scene_failure_detail(message: str, fail_label: str = "挑战") -> str:
 
 def _format_scene_drop(reward: dict) -> dict:
     """把一次关卡掉落合成一条日志，保留装备详情卡片。无掉落时返回空字典。"""
+    return _format_drop_items((reward.get("Drop") or {}).get("Items") or [])
+
+
+def settle_scene_drop(reward: dict) -> dict:
+    from .equipment_sale import record_drops
+    record_drops((reward.get("Drop") or {}).get("Items") or [])
+    return _format_scene_drop(reward)
+
+
+def _format_drop_items(items, prefix="获得 ", *, extra_labels=()) -> dict:
     counter: dict = {}
     equips = []
-    for it in (reward.get("Drop") or {}).get("Items") or []:
+    for it in items:
         eq = it.get("Equipment")
         if eq is not None:
             equips.append(parse_equipment(eq))
         else:
             _collect_items([it], counter)
-    if not counter and not equips:
+    labels = list(extra_labels)
+    if counter:
+        labels.append(_fmt_items(counter))
+    if not labels and not equips:
         return {}
 
-    items_txt = _fmt_items(counter) if counter else ""
+    items_txt = "、".join(labels)
     if equips:
         eq_list = []
         for card in equips:
@@ -2865,24 +3071,44 @@ def _format_scene_drop(reward: dict) -> dict:
             eq_list.append({"text": f"{lv_txt}{tier}{card.get('name') or card.get('staticID')}",
                             "card": card})
         line = {"type": "drop", "text": items_txt, "equips": eq_list}
-        detail = "获得 " + "、".join(([items_txt] if items_txt else []) + [e["text"] for e in eq_list])
+        if prefix != "获得 ":
+            line["prefix"] = prefix
+        detail = prefix + "、".join(([items_txt] if items_txt else []) + [e["text"] for e in eq_list])
     else:
-        line = detail = f"获得 {items_txt}"
+        line = detail = prefix + items_txt
     return {"lines": [line], "detail": detail}
+
+
+def _sweep_stamina_stop(c: GameClient, scene_id: str, reserve_urgent: bool) -> dict | None:
+    from .game_data import sweep_energy
+    costs = sweep_energy()
+    pending = urgent_missions(c) if reserve_urgent else []
+    try:
+        cost = costs[scene_id]
+        reserve = sum(costs[mission["SceneID"]] for mission in pending)
+    except KeyError as error:
+        return {"ok": False, "precheckStop": True, "detail": f"缺少关卡 {error.args[0]} 的体力配置，已停止"}
+    current = c.resource_gauges()["stamina"]["current"]
+    if reserve_urgent:
+        reserve += 1  # 本场可能新增一个紧急任务。
+    required = cost + reserve
+    if current >= required:
+        return None
+    note = f"，含紧急任务预留 {reserve}" if reserve else ""
+    detail = f"体力不足（{current}/{required}{note}），已停止扫荡"
+    return {"ok": False, "precheckStop": True, "detail": detail}
 
 
 def _finish_scene(c: GameClient, scene_id: str, team_id: str,
                   quick_battle: bool = True, support: dict | None = None,
                   meta: dict | None = None, fail_label: str = "扫荡",
-                  scene_data: dict | None = None, dead_count: int = 0) -> dict:
+                  scene_data: dict | None = None, dead_count: int = 0, reserve_urgent: bool = False) -> dict:
     """提交一次关卡结算(照抓包 SceneHandler.FinishScene 请求复现)。
     讨伐扫荡/元素探索/活动关卡共用；活动关卡多传 support(助战成员)+ 用 _ACTIVITY_META。
 
-    两处暂时简化(先跑通再补)：
     - Camp2DeadList(战斗中被击杀的敌方单位标识)：扫荡带空列表、活动不带；
       紧急任务按场景敌人数生成随机 UUID（与抓包中的客户端临时 UUID 语义一致）。
-    - 体力不足/背包已满等失败场景目前无法从请求前置判断(需要专门抓包该失败响应)，
-      先用"响应里有没有 Drop.Items"作为唯一成功判据：没有掉落就当失败并停止循环。
+    - 发送结算前检查体力；发送后以实际掉落判断本场是否成功。
     """
     m = meta or _SWEEP_META
     state = c.account_state or {}
@@ -2895,6 +3121,10 @@ def _finish_scene(c: GameClient, scene_id: str, team_id: str,
          if s.get("StaticID") == scene_id), None)
     if scene is None:
         raise GameError(f"关卡 {scene_id} 未在账号数据中找到(可能尚未解锁)")
+
+    stop = _sweep_stamina_stop(c, scene_id, reserve_urgent)
+    if stop:
+        return stop
 
     role_pos_map = team.get("TeamSetting", {}).get("RolePosMap", {})
     if not role_pos_map:
@@ -2938,7 +3168,7 @@ def _finish_scene(c: GameClient, scene_id: str, team_id: str,
     urgent_result = ({"urgentMissionContainer": urgent_container}
                      if urgent_container is not None else {})
 
-    drop = _format_scene_drop(res)
+    drop = settle_scene_drop(res)
     # costItems/dropItems 供 QQ 扫荡逐轮核对实际扣费与聚合掉落；桌面端忽略多余键。
     settlement = {"costItems": res.get("CostItems"), "dropItems": (res.get("Drop") or {}).get("Items") or []}
     if not drop:
@@ -3016,7 +3246,7 @@ def _is_activity_live(entry: dict | None, now_ms: int) -> bool:
 _ACTIVITY_TIERS = {12: "困难", 13: "精英", 14: "地狱"}
 
 
-def activity_scenes(state: dict) -> list[dict]:
+def activity_scenes(state: dict, *, now_ms=None) -> list[dict]:
     """从账号快照抽出当期活动的全部已解锁关卡，每个活动内按关卡倒序。
 
     SceneDataContainer 里存在记录即视为已解锁，不检查 Stars；未通关关卡仍允许选择，
@@ -3036,7 +3266,7 @@ def activity_scenes(state: dict) -> list[dict]:
             (int(m.group(2)), int(m.group(3)), m.group(0)))
     names = _activity_names()
     sched = _activity_schedule(state)
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
     out = []
     for fam in sorted(fam_stages):
         # BH188 -> BranchH188。排期表非当期(含查不到)的族直接跳过。
@@ -3083,7 +3313,7 @@ def support_brief(entry: dict) -> dict | None:
     """助战条目 -> 前端展示用精简项，无队长/无 CUID 则 None。
 
     {cuid, name, hero:{id,name,level,star,imprint}}。助战列表和收藏夹共用，
-    保证两边卡片长得一样(avatar/grade 由 appcore 补，见 activity_options)。
+    保证两边卡片长得一样(avatar/grade 由 appcore 补，见 activity_supports)。
     """
     cap = _support_captain(entry)
     if cap is None:
@@ -3167,11 +3397,11 @@ def _build_support(entry: dict) -> dict:
 
 
 def activity_once(c: GameClient, scene_id: str, team_id: str,
-                  support_entry: dict | None = None, quick_battle: bool = True) -> dict:
+                  support_entry: dict | None = None, quick_battle: bool = True, *, reserve_urgent=False) -> dict:
     """活动关卡一次。support_entry=助战列表原始条目(None=不用助战)。"""
     support = _build_support(support_entry) if support_entry else None
     return _finish_scene(c, scene_id, team_id, quick_battle, support=support,
-                         meta=_ACTIVITY_META, fail_label="活动关卡")
+                         meta=_ACTIVITY_META, fail_label="活动关卡", reserve_urgent=reserve_urgent)
 
 
 # ============ 紧急任务（由活动关卡自动清理） ============
@@ -3222,7 +3452,7 @@ def urgent_missions(c: GameClient) -> list[dict]:
     container = state.get("UrgentMissionContainer")
     if not isinstance(container, dict):
         return []
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = game_clock.now_ms(c)
     source = container.get("Missions") or []
     missions = [m for m in source
                 if isinstance(m, dict)
@@ -3343,6 +3573,22 @@ ARENA_NPC_COUNT = 10
 ARENA_CHECK_ROUTE = "PVPHandler.PVPCheckTicket"
 ARENA_END_ROUTE = "PVPHandler.NPCPVPBattleEnd"
 ARENA_FLAG_ID = "4"          # 旗帜(每次挑战扣 1，MaxCount 5，随时间恢复)
+ARENA_MIN_FLAGS = 1          # 每次挑战消耗 1 面旗帜，有 1 面即可发起。
+
+
+def arena_flag_status(c: GameClient) -> dict:
+    """Read the projected flag balance and its exact eligibility time locally."""
+    sampled = c.resource_gauges()["flag"]
+    gauge = sampled.get("spendable", sampled)
+    count = gauge.get("current") or 0
+    if count >= ARENA_MIN_FLAGS:
+        return {"ready": True, "nextMs": None}
+    recovery = gauge.get("recovery") or {}
+    next_ms = None
+    if (recovery and (gauge.get("max") or 0) >= ARENA_MIN_FLAGS):
+        next_ms = int(sampled["sampledAtMs"] + recovery["nextInMs"]
+                      + (ARENA_MIN_FLAGS - count - 1) * recovery["intervalMs"])
+    return {"ready": False, "nextMs": next_ms}
 
 # 竞技场战斗元信息：**与扫荡/活动都不同的第三套**，照抓包原样(别跨类型套用)。
 #   扫荡 IsRepeatAuto=1/FinishWave=1；活动 IsRestart=1；竞技场全 0 且 IsNPCPVP=1。
@@ -3384,6 +3630,12 @@ def arena_npcs() -> list[dict]:
     """10 个地狱级 NPC 的清单(供前端展开页渲染)。"""
     return [{"n": n, "sceneId": arena_scene_id(n), "name": arena_npc_name(n)}
             for n in range(1, ARENA_NPC_COUNT + 1)]
+
+
+def arena_ready_time(snapshot_ms=None, runtime_ms=None) -> int:
+    """Pad confirmed NPC cooldowns once; local retry timestamps stay separate."""
+    cooldown_ms = max(snapshot_ms or 0, runtime_ms or 0)
+    return cooldown_ms + game_clock.TASK_BOUNDARY_GRACE_MS if cooldown_ms > 0 else 0
 
 
 def arena_next_times(state: dict) -> dict[str, int]:
@@ -3499,7 +3751,12 @@ def arena_sweep_once(c: GameClient, n: int, team_id: str) -> dict:
     except GameMessage as m:
         if "cooldown" in m.msg.lower() or "冷却" in m.msg:
             return wait_for_login(m.msg)
-        return {"ok": False, "detail": f"{name}：{m.msg}", "raw": m.msg}
+        if m.msg.strip() == "Item not enough":
+            c.note_resource_empty(ARENA_FLAG_ID)
+            return {"ok": False, "waitingForFlags": True,
+                    "detail": f"{name}：旗帜不足（{m.msg}），等待旗帜恢复", "raw": m.msg}
+        detail = m.msg
+        return {"ok": False, "detail": f"{name}：{detail}", "raw": m.msg}
     except TaskDeferred:
         raise
     except Exception as error:
@@ -3543,14 +3800,14 @@ def arena_sweep_once(c: GameClient, n: int, team_id: str) -> dict:
             "isWin": win, "sceneId": scene_id, "raw": None}
 
 
-# 明确的普通失败按 5 分钟退避；结果不明或冷却被拒则等待登录同步。
+# 旗帜不足等待恢复；其它明确失败按 5 分钟退避；结果不明或冷却被拒等待登录同步。
 ARENA_RETRY_GAP_MS = TASK_RETRY_MS
 
 
 def task_arena_npc(c: GameClient, params: dict | None = None,
                    rt: dict | None = None,
                    emit: Callable[[dict], None] | None = None) -> dict:
-    """竞技场 NPC(地狱级) 自动扫荡，各 NPC 独立冷却、退避或等待登录同步。
+    """竞技场 NPC 自动扫荡：独立冷却/登录同步，旗帜恢复后再挑战。
 
     params: {"picked": [n...], "teamId": "0"}
     rt:     该账号的运行时状态(由 accounts.Account 持有、跨轮次保留、重登即清):
@@ -3560,7 +3817,7 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
       - retryMs = 失败后的 5 分钟退避
       - waitingForLogin = 冷却被拒或结果不明，成功登录同步前不再挑战
 
-    **闸门 = max(登录快照算出的冷却, 本轮跑出来的 nextMs, retryMs)**。
+    **闸门 = max(max(登录快照冷却, 本轮 nextMs) + 5 秒, retryMs)**。
     快照那份是关键：早先只认内存里的 nextMs，一换账号就是全新 Account ⇒ 全部显示
     "可挑战" ⇒ 盲打一轮，**每个都白扣一面旗帜**才从响应得知还在冷却（实测确认扣旗
     发生在拒绝之前）。现在登录/重登就能从快照读出真实档期，不会再白扣。
@@ -3573,7 +3830,8 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
     if not picked:
         return {"ok": True, "skipped": True, "detail": "未勾选任何 NPC，跳过"}
 
-    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    now_ms = game_clock.now_ms(c)
+    local_to_server = now_ms - int(time.time() * 1000)
     next_map = rt.setdefault("nextMs", {})
     retry_map = rt.setdefault("retryMs", {})
     waiting_map = rt.setdefault("waitingForLogin", {})
@@ -3585,8 +3843,9 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
         if waiting_map.get(sid):
             paused += 1
             continue
-        gate = max(snap_map.get(sid) or 0, next_map.get(sid) or 0,
-                   retry_map.get(sid) or 0)
+        retry_local_ms = retry_map.get(sid)
+        retry_server_ms = int(retry_local_ms) + local_to_server if retry_local_ms else 0
+        gate = max(arena_ready_time(snap_map.get(sid), next_map.get(sid)), retry_server_ms)
         if gate and now_ms < gate:
             waiting += 1
             continue
@@ -3600,6 +3859,9 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
 
     lines, fail_count = [], 0
     for n in due:
+        # 每个 NPC 发起前重读，前一场的 CostItems 已可能消耗旗帜。
+        if not arena_flag_status(c)["ready"]:
+            break
         sid = arena_scene_id(n)
         try:
             r = arena_sweep_once(c, n, team_id)
@@ -3613,16 +3875,24 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
             waiting_map[sid] = True
             next_map.pop(sid, None)
             retry_map.pop(sid, None)
+        elif r.get("waitingForFlags"):
+            fail_count += 1
+            retry_map.pop(sid, None)
         elif r.get("ok"):
             retry_map.pop(sid, None)
             if r.get("nextMs"):
                 next_map[sid] = r["nextMs"]
         else:
             fail_count += 1
-            retry_map[sid] = int(datetime.now(tz=timezone.utc).timestamp() * 1000) + ARENA_RETRY_GAP_MS
+            retry_map[sid] = int(time.time() * 1000) + ARENA_RETRY_GAP_MS
         lines.append(r["detail"])
         if emit is not None:
             emit({"ok": bool(r.get("ok")), "detail": r["detail"]})
+        if r.get("waitingForFlags"):
+            break  # 所有 NPC 共用旗帜，不能继续用其它 NPC 试探。
+
+    if not lines:
+        return {"ok": True, "skipped": True, "detail": "旗帜不足，等待旗帜恢复"}
 
     return {
         "ok": fail_count == 0,
@@ -3633,15 +3903,62 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
     }
 
 
-def task_friend_support(c: GameClient) -> dict:
-    """助战好友日常奖励。"""
+def support_reward_status(runtime: dict, now_ms: int, server_now_ms: int) -> dict:
+    deadline = runtime.get("nextRewardMs")
+    due = now_ms if deadline is None else now_ms + deadline - server_now_ms
+    retry_at = runtime.get("retryAtMs") or 0
+    next_ms = max(due, retry_at)
+    return {"ready": next_ms <= now_ms, "nextMs": max(now_ms, next_ms),
+            "checking": deadline is None, "retrying": retry_at > now_ms}
+
+
+def _support_reward_time(response):
+    value = _ms(response.get("NextRewardTime")) if isinstance(response, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return int(value)
+    return None
+
+
+def task_friend_support(c: GameClient, _params=None, runtime: dict | None = None) -> dict:
+    """以服务器档期为准，领取结果不明确时先重新查询档期。"""
+    runtime = {} if runtime is None else runtime
+    enabled = getattr(c, "friend_support_enabled", lambda: True)
+    skipped = {"ok": True, "skipped": True}
+    if not enabled():
+        return skipped
+    deadline = runtime.get("nextRewardMs")
+    if deadline is None:
+        try:
+            response = c.call("SupportFriendHandler.QuerySupportRewardTime", c._auth_data())
+        except TaskDeferred:
+            raise
+        except Exception as error:
+            return {"ok": False, "detail": f"查询助战奖励档期失败：{error}"}
+        deadline = _support_reward_time(response)
+        if deadline is None:
+            return {"ok": False, "detail": "助战奖励档期响应异常"}
+        runtime["nextRewardMs"] = deadline
+    if game_clock.now_ms(c) < deadline or not enabled():
+        return skipped
+    runtime.pop("nextRewardMs", None)
     try:
-        res = c.call("SupportFriendHandler.GetReward", c._auth_data())
-    except GameMessage as m:
-        ok = _is_done_msg(m.msg)
-        return {"ok": ok, "detail": ("助战奖励已领取" if ok else f"领取失败：{m.msg}"), "raw": m.msg}
-    point = res.get("SupportInfo", {}).get("Point")
-    return {"ok": True, "detail": f"助战奖励已领取，当前点数 {point}", "raw": res}
+        response = c.call("SupportFriendHandler.GetReward", c._auth_data())
+    except TaskDeferred:
+        raise
+    except Exception as error:
+        return {"ok": False, "detail": f"助战奖励领取未确认：{error}，重试前将重新查询档期"}
+    info = response.get("SupportInfo") if isinstance(response, dict) else None
+    drop = response.get("Drop") if isinstance(response, dict) else None
+    rewards: dict = {}
+    _collect_items(drop.get("Items") if isinstance(drop, dict) else [], rewards)
+    points = rewards.get("24", 0) + rewards.get(24, 0)
+    detail = f"获得 {points} 友情点数" if points > 0 else ""
+    next_reward = _support_reward_time(info)
+    if next_reward is None or next_reward <= game_clock.now_ms(c):
+        error = "下次助战奖励档期未确认，重试前将重新查询档期"
+        return {"ok": False, "detail": f"{detail}，{error}" if detail else error}
+    runtime["nextRewardMs"] = next_reward
+    return {"ok": True, "skipped": not detail, "detail": detail}
 
 
 # 任务注册表：id -> 元信息。
@@ -3659,25 +3976,16 @@ def _redeem_error_status(message: str) -> str:
 
 def _query_redeem_mail(c: GameClient, code: str, *,
                        max_attempts: int = 3) -> tuple[dict | None, str | None]:
-    import time
-    window = (c.account_state or {}).get("MailContainer", {}).get("Mails", [])
-    cursor = ""
-    if window:
-        def sent_ms(mail):
-            value = mail.get("SentTime")
-            return value.get("$date", 0) if isinstance(value, dict) else (value or 0)
-        oldest = min(window, key=sent_ms)
-        cursor = _mail_id(oldest) or ""
     for attempt in range(max_attempts):
         try:
-            response = c.call("MailHandler.QueryNewestMails", c._auth_data({"MailID": cursor}))
+            mails = _query_mail(c)
         except GameMessage as message:
             return None, message.msg
         except TaskDeferred:
             raise
         except Exception as error:
             return None, f"邮件查询失败（{type(error).__name__}）"
-        for mail in response.get("Mails", []) or []:
+        for mail in mails:
             if (mail.get("StaticID") == "RedemptionSuccessful"
                     and mail.get("MailSource") == code):
                 return mail, None
@@ -3796,13 +4104,17 @@ TASKS: dict[str, dict] = {
         "name": "每日签到", "desc": "月历、月卡与活动签到",
         "fn": task_month_signin, "kind": "toggle", "wantsRuntime": True,
     },
-    "friend_support": {
-        "name": "助战好友", "desc": "领取助战好友每日奖励",
-        "fn": task_friend_support, "kind": "always",
-    },
     "send_meal": {
         "name": "每日体力", "desc": "自动获取每日早上 8:00 与晚上 20:00 发放的 50 体力至邮箱",
         "fn": task_send_meal, "kind": "toggle", "wantsRuntime": True,
+    },
+    "friend_support": {
+        "name": "助战奖励", "desc": "到点自动领取助战友情点数",
+        "fn": task_friend_support, "kind": "toggle", "wantsRuntime": True,
+    },
+    "auto_claim_mail": {
+        "name": "邮件领取", "desc": "自动按规则领取邮件",
+        "fn": task_auto_claim_mail, "kind": "toggle", "ui": "mail",
     },
     "reactor": {
         "name": "动力转换", "desc": f"基地 · 动力转换（每次领取至少间隔 {REACTOR_MIN_CLAIM_HOURS} 小时）",
@@ -3819,6 +4131,10 @@ TASKS: dict[str, dict] = {
     "sf_tesseract": {
         "name": "技能模块", "desc": "基地 · 生产中心（到点即领，生产中自动加速 3 次）",
         "fn": task_tesseract, "kind": "toggle",
+    },
+    "chip_craft": {
+        "name": "炼制强化芯片", "desc": "每周炼制最上级装备芯片与饰品芯片，各两次",
+        "fn": task_chip_craft, "kind": "toggle", "wantsRuntime": True, "needsFreshState": True,
     },
     "dispatch": {
         "name": "派遣任务", "desc": "到点领取并用原队伍自动续派（体力不足只领不派）",
@@ -3837,7 +4153,7 @@ TASKS: dict[str, dict] = {
     },
     "free_summon": {
         "name": "每日免费招募", "desc": "每日常规招募的免费额度，只在确认免费时抽取",
-        "fn": task_free_summon, "kind": "toggle", "needsFreshState": True,
+        "fn": task_free_summon, "kind": "toggle", "needsFreshState": True, "wantsRuntime": True,
     },
     # 唯一"开关 + 展开页"的 toggle 任务(其余带 ui 的都是 manual)：展开页里勾选要打的
     # NPC。wantsRuntime=True 让 run_toggle_tasks 把该账号的退避状态传给 fn 第三参。
@@ -3855,6 +4171,16 @@ TASKS: dict[str, dict] = {
         "fn": task_activity_vote, "kind": "toggle", "ui": "voting",
         "wantsRuntime": True, "streamsResults": True, "needsFreshState": True,
     },
+    "anniversary": {
+        "name": "周年挑战", "desc": "自动领取每日任务与累计积分奖励",
+        "fn": task_anniversary, "kind": "toggle", "ui": "anniversary",
+        "wantsRuntime": True, "streamsResults": True, "needsFreshState": True,
+    },
+    "activity_store": {
+        "name": "商店购买", "desc": "按限购周期，在货币充足时自动购买勾选的商品",
+        "fn": task_activity_store, "kind": "toggle", "ui": "activity_store",
+        "wantsRuntime": True, "streamsResults": True,
+    },
     "redeem_code": {
         "name": "兑换码领取", "desc": "自动抓取并兑换最新兑换码奖励",
         "fn": task_redeem_codes, "kind": "toggle", "wantsRuntime": True, "ui": "redeem_code",
@@ -3862,11 +4188,11 @@ TASKS: dict[str, dict] = {
     },
     "claim_mail": {
         "name": "一键领邮件", "desc": "领取邮箱内所有未领奖励",
-        "fn": task_claim_mail, "kind": "manual",
+        "fn": task_claim_mail, "kind": "manual", "ui": "mail",
     },
     "store_buy": {
-        "name": "商店购买", "desc": "按商店切换货架，勾选要买的商品后一键批量购买",
-        "kind": "manual", "ui": "storebuy",  # 前端自定义渲染，走 /api/store/*
+        "name": "商店购买", "desc": "勾选商品并设置次数后批量购买",
+        "kind": "manual", "ui": "storebuy",
     },
     "shop_diamond": {
         "name": "秘密商店刷新(钻石)", "desc": "花钻石刷新指定次数，遇目标道具自动购买",
@@ -3888,8 +4214,12 @@ TASKS: dict[str, dict] = {
         "name": "元素探索", "desc": "选择属性、已解锁关卡与队伍，按次数循环扫荡，无掉落自动停止",
         "kind": "manual", "ui": "sweep", "sweepKind": "elf",
     },
+    "main_story": {
+        "name": "主线关卡", "desc": "自动推进主线关卡",
+        "kind": "manual", "ui": "main_story",
+    },
     "activity_scene": {
-        "name": "活动关卡", "desc": "选择当期活动、队伍与助战好友，按次数扫荡或自动推进已开放关卡",
+        "name": "活动关卡", "desc": "扫荡、自动推进活动关卡，领取故事与成就奖励",
         "kind": "manual", "ui": "activity",  # 前端自定义渲染，走 /api/activity/* 而非 /api/tasks/run
     },
     "abyss_auto": {
@@ -3923,7 +4253,7 @@ def run_task(client: GameClient, task_id: str, params: dict | None = None,
 def run_auto_tasks(client: GameClient,
                    on_result: Callable[[dict], None] | None = None,
                    should_stop: Callable[[], bool] | None = None) -> list[dict]:
-    """会话启动任务（助战），每项完成后立即报告结果。"""
+    """会话启动任务，每项完成后立即报告结果。"""
     results = []
     for tid, t in TASKS.items():
         if t.get("kind") != "always":
@@ -4000,28 +4330,44 @@ def manual_tasks() -> list[dict]:
 
 
 def next_claim_times(state: dict, params: dict | None = None, *,
-                     runtime: dict | None = None, now_ms: int | None = None) -> dict:
+                     runtime: dict | None = None, now_ms: int | None = None,
+                     local_now_ms: int | None = None) -> dict:
     """各定时 toggle 任务的"下次可领时间"，供前端在开关旁展示。
 
     返回 {task_id: {"nextMs": 毫秒时间戳 or None, "ready": bool}}。
     读的是 account_state 缓存（登录快照 + 每次领取后的写回），比较绝对时间戳，
     与任务内部的到点判断同源，所以展示与实际巡检行为一致。
       - month_signin: 每次成功登录后一次，成功后等待下一次登录或每日快照刷新
-      - send_meal: 账号快照刷新后 / 晚间 20:01，runtime 带账号刷新档期与邮件确认状态
-      - reactor: 上次领取 + 最短领取间隔
-      - 基地生产中心三项: 各自 NextCanReceive*Time
-      - dispatch: 最早一个未完成派遣的 FinishTime（全空/全完成则视为可领/无）
+      - send_meal: 账号快照刷新后 / 晚间 20:00:05，runtime 带账号刷新档期与邮件确认状态
+      - reactor: 上次领取 + 最短领取间隔 + 5s
+      - 基地生产中心三项: 各自 NextCanReceive*Time + 5s
+      - dispatch: 最早一个未完成派遣的 FinishTime + 5s（全空/全完成则视为可领/无）
       - shop_free: 货架 LastResetTime + 1h1s，缺少时间戳时返回 None + ready=True
       - abyss_sweep / free_summon: 不是计时型，靠 `blocked`/`note` 两个附加键表达
         状态（blocked 非空 = 前端把开关置灰并显示原因，与任务内部的拒绝条件同源）
     """
     state = state or {}
     now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+    # Game comparisons use server time; the API continues returning local
+    # deadlines so Date.now() countdowns and relative retries share one scale.
+    offset = 0 if local_now_ms is None else int(local_now_ms) - now_ms
     out: dict = {}
     out["month_signin"] = month_signin_status((runtime or {}).get("month_signin"), now_ms)
-    out["send_meal"] = send_meal_status(state, (runtime or {}).get("send_meal"), now_ms)
+    out["send_meal"] = send_meal_status(state, (runtime or {}).get("send_meal"), now_ms,
+                                      local_now_ms=local_now_ms)
     out['activity_vote'] = voting_status(state, (params or {}).get('activity_vote'),
                                          (runtime or {}).get('activity_vote'), now_ms=now_ms)
+    if out['activity_vote']['nextMs'] is not None:
+        out['activity_vote']['nextMs'] += offset
+    out['anniversary'] = anniversary_status(state, (params or {}).get('anniversary'),
+                                           (runtime or {}).get('anniversary'), now_ms=now_ms)
+    out['anniversary']['localNowMs'] = now_ms + offset
+    if out['anniversary']['nextMs'] is not None:
+        out['anniversary']['nextMs'] += offset
+    out['activity_store'] = activity_store_status(state, (params or {}).get('activity_store'),
+                                                 (runtime or {}).get('activity_store'), now_ms=now_ms)
+    if out['activity_store']['nextMs'] is not None:
+        out['activity_store']['nextMs'] += offset
 
     daily = daily_achievement_status(state)
     weekly = weekly_achievement_status(state)
@@ -4048,25 +4394,28 @@ def next_claim_times(state: dict, params: dict | None = None, *,
         "noteParts": notes,
     }
     def entry(next_ms):
-        return {"nextMs": next_ms, "ready": (next_ms is None or now_ms >= next_ms)}
+        return {"nextMs": next_ms + offset if next_ms is not None else None,
+                "ready": (next_ms is None or now_ms >= next_ms)}
 
-    # 动力转换：上次领取 + 最短领取间隔
+    # 动力转换与执行共用服务器档期，包含 5 秒余量。
     reactor = state.get("ArkReactorData", {}) or {}
-    last_ms = _ms(reactor.get("LastMoneyReceivedTime"))
-    out["reactor"] = entry((last_ms + REACTOR_MIN_CLAIM_HOURS * 3600_000) if last_ms is not None else None)
+    out["reactor"] = entry(reactor_next_ms(reactor))
 
     # 基地生产中心三项
     lab = state.get("ArkStarForceLabData", {}) or {}
     for tid, (_disp, field, _route) in zip(
         ("sf_potion", "sf_starforce", "sf_tesseract"), STARFORCE_REWARDS
     ):
-        out[tid] = entry(_starforce_next_ms(lab, field))
+        out[tid] = entry(_starforce_claim_ms(lab, field))
 
     out["sf_tesseract"]["charge"] = tesseract_charge_status(lab, now_ms)
+    if out["sf_tesseract"]["charge"].get("nextMs") is not None:
+        out["sf_tesseract"]["charge"]["nextMs"] += offset
 
     # 派遣任务：取最早的未完成 FinishTime；无派遣任务则 ready
     quests = (state.get("ArkHighCommandData", {}) or {}).get("DispatchedQuests") or []
-    finishes = [fm for fm in (_ms(q.get("FinishTime")) for q in quests) if fm is not None]
+    finishes = [fm + game_clock.TASK_BOUNDARY_GRACE_MS
+                for fm in (_ms(q.get("FinishTime")) for q in quests) if fm is not None]
     pending = [fm for fm in finishes if fm > now_ms]
     # 部分派遣已完成时仍须立即处理，不能被其它槽位未来的 FinishTime 挡住。
     out["dispatch"] = entry(min(pending) if pending and len(pending) == len(finishes) else None)
@@ -4089,17 +4438,5 @@ def next_claim_times(state: dict, params: dict | None = None, *,
         out["abyss_sweep"] = {"nextMs": None, "ready": prog["sync"] > 0,
                               "note": floor_txt}
 
-    # 每日免费招募：读常规招募档的 FreeBuyCount（与任务的判定同源）
-    rec = _summon_record(state)
-    if rec is None:
-        out["free_summon"] = {
-            "nextMs": None, "ready": False,
-            "blocked": "账号快照里没有常规招募档位，请刷新后再试",
-        }
-    else:
-        used = int(rec.get("FreeBuyCount") or 0)
-        out["free_summon"] = {
-            "nextMs": None, "ready": used == 0,
-            "note": "免费额度可用" if used == 0 else f"今日免费额度已用（{used} 次）",
-        }
+    out["free_summon"] = free_summon_status(state, (runtime or {}).get("free_summon"), now_ms=now_ms)
     return out

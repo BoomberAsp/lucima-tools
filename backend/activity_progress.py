@@ -10,6 +10,7 @@ import time
 import uuid
 
 from . import config
+from . import game_clock
 from .abyss_state import metadata
 from .game_client import GameError, GameMessage, TaskDeferred
 from .game_data import activity_open, enabled
@@ -61,9 +62,9 @@ def scenes(state: dict, family: str = "", *, now=None) -> list[dict]:
     return sorted(result, key=lambda row: (row["family"], row["chapter"], row["stage"]))
 
 
-def options(state: dict) -> list[dict]:
+def options(state: dict, *, now=None) -> list[dict]:
     groups = {}
-    for scene in scenes(state):
+    for scene in scenes(state, now=now):
         group = groups.setdefault(scene["family"], {"id": scene["family"], "name": scene["activityName"], "scenes": []})
         group["scenes"].append(scene)
     for group in groups.values():
@@ -72,8 +73,8 @@ def options(state: dict) -> list[dict]:
     return list(groups.values())
 
 
-def scene_record(state: dict, sid: str) -> dict:
-    available = next((scene for scene in scenes(state) if scene["id"] == sid), None)
+def scene_record(state: dict, sid: str, *, now=None) -> dict:
+    available = next((scene for scene in scenes(state, now=now) if scene["id"] == sid), None)
     if not available:
         raise GameError("活动关卡未开放，请刷新账号状态")
     prerequisite = available["preScene"]
@@ -96,9 +97,13 @@ def validate_scene(sid: str) -> dict:
     return scene
 
 
-def start_info(state: dict, sid: str, team_id: str, support: dict | None = None) -> dict:
-    from .tasks import _build_role_for_battle, _to_send_format
+def start_info(state: dict, sid: str, team_id: str, support: dict | None = None, *, now=None) -> dict:
     scene = validate_scene(sid)
+    return single_team_start_info(state, scene_record(state, sid, now=now), scene, team_id, support)
+
+
+def single_team_start_info(state: dict, record: dict, scene: dict, team_id: str, support: dict | None = None) -> dict:
+    from .tasks import _build_role_for_battle, _to_send_format
     story = (scene.get("MyCampTeam") or {}).get("Ms")
     if story:
         roster = {}
@@ -119,7 +124,7 @@ def start_info(state: dict, sid: str, team_id: str, support: dict | None = None)
         if not role_map:
             raise GameError("所选队伍不存在或没有配置角色，请检查队伍设置")
         roster = {str(pos): _build_role_for_battle(state, role) for role, pos in role_map.items()}
-    result = {"SceneData": _to_send_format(scene_record(state, sid)), "CampData1": {"PositionRoleMap": roster},
+    result = {"SceneData": _to_send_format(record), "CampData1": {"PositionRoleMap": roster},
               "CampData2": {}, "IsRestart": 0, "Round": 0, "GM_Wave": 0, "IsRepeatAuto": 0}
     if support is not None and not story:
         result["Support"] = deepcopy(support)
@@ -127,7 +132,7 @@ def start_info(state: dict, sid: str, team_id: str, support: dict | None = None)
 
 
 def finish_once(client, info: dict, scene: dict) -> dict:
-    from .tasks import _cache_urgent_missions, _format_scene_drop, _scene_failure_detail
+    from .tasks import _cache_urgent_missions, settle_scene_drop, _scene_failure_detail
     sid = info["SceneData"]["StaticID"]
     client._activity_pending = (client.account_state, sid)
     try:
@@ -145,7 +150,7 @@ def finish_once(client, info: dict, scene: dict) -> dict:
     _cache_urgent_missions(client, reward)
     returned = reward.get("SceneData") or {}
     confirmed = returned.get("StaticID") == sid and cleared(returned)
-    return {**(_format_scene_drop(reward) if confirmed else {}), "ok": confirmed, "confirmed": confirmed,
+    return {**(settle_scene_drop(reward) if confirmed else {}), "ok": confirmed, "confirmed": confirmed,
             "detail": "通关成功" if confirmed else "结算结果未确认，等待登录同步刷新"}
 
 
@@ -160,7 +165,8 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
     pending = getattr(client, "_activity_pending", None)
     if pending and pending[0] is state:
         raise GameError(f"关卡 {pending[1]} 结果未确认，等待登录同步刷新")
-    initial = scenes(state, family)
+    now = game_clock.now_ms(client) / 1000
+    initial = scenes(state, family, now=now)
     if not initial:
         raise GameError("当前活动没有开放的关卡")
     support = _build_support(support_entry) if support_entry else None
@@ -174,7 +180,8 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
                 "completed": sum(stage["cleared"] for stage in initial)}
 
     def publish(**extra):
-        live = scenes(state, family)
+        now = game_clock.now_ms(client) / 1000
+        live = scenes(state, family, now=now)
         progress.update(sceneId=current, total=len(live), completed=sum(s["cleared"] for s in live), **extra)
         if server_limits is not None:
             progress.update(confirmedCount=len(completed), confirmedEnergy=energy_used)
@@ -191,7 +198,8 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
     while True:
         if cancel_event.is_set():
             return result(False, "自动推关已停止")
-        live = scenes(state, family)
+        now = game_clock.now_ms(client) / 1000
+        live = scenes(state, family, now=now)
         if not live:
             return result(False, "活动已结束，自动推关已停止", stop_reason="activity_closed")
         todo = [stage for stage in live if not stage["cleared"]]
@@ -228,7 +236,7 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
         if scene.get("EnterCost"):
             return result(False, "此关卡有额外入场消耗，暂不支持自动推关", stop_reason="extra_cost")
         try:
-            info = start_info(state, current, team_id, support)
+            info = start_info(state, current, team_id, support, now=game_clock.now_ms(client) / 1000)
         except (GameError, AttributeError, KeyError, TypeError, ValueError):
             if server_limits is None:
                 raise

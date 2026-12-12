@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import math
 import re
 import time
+from . import game_clock
 from .game_client import GameClient, GameError, GameMessage
 from .game_data import activity_open, public_int
 
@@ -265,16 +266,7 @@ class GuildService:
         self.donation_reserves = donation_reserves({"reserve": reserves})
 
     def now_ms(self):
-        now = int(time.time() * 1000)
-        # Status polling does not take the game-request lock; copy the clock
-        # before a concurrent successful login clears the old runtime.
-        runtime = dict(self.runtime)
-        if "serverTimeMs" in runtime:
-            return runtime["serverTimeMs"] + now - runtime["serverTimeSyncedAtMs"]
-        try:
-            return int(float(self.client.account_state["Utc"]) * 1000) + now - runtime["stateSyncedAtMs"]
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return now
+        return game_clock.now_ms(self.client)
 
     def snapshot(self):
         state = self.client.account_state or {}
@@ -336,8 +328,9 @@ class GuildService:
         if not count:
             return 0
         self._call(rule["route"], {"ItemID": rule["item"], "Count": count})
-        after = self.donation_status()[kind]
-        if after["donated"] != before["donated"] + count:
+        own = (self.client.account_state or {}).get("PlayerGuildInfo") or {}
+        confirmed = _nonnegative_int(own.get(rule["field"]))
+        if confirmed != before["donated"] + count:
             raise GameError("佣兵团捐赠响应未确认次数，等待下次同步后确认")
         return count
 
@@ -362,12 +355,7 @@ class GuildService:
                 if after is not None and end is not None and end > after:
                     pending.pop(identifier, None)
                     (self.runtime.get("captainShopStatusSyncRetryAtMs") or {}).pop(identifier, None)
-        try:
-            stamp = int(float(result["Utc"]) * 1000)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
-        else:
-            self.runtime.update(serverTimeMs=stamp, serverTimeSyncedAtMs=int(time.time() * 1000))
+        game_clock.sync(self.client, result)
         if isinstance(result.get("Info"), dict):
             state["Info"] = {**(state.get("Info") or {}), **deepcopy(result["Info"])}
         guild = result.get("GuildData")
@@ -422,6 +410,21 @@ class GuildService:
         gid = guild_id(state)
         record = guild.get("Record") or {}
         week = _nonnegative_int(record.get("LastResetQuestWeek"))
+        if (week is not None and week == (state.get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek")
+                and week != self.runtime.get("weeklyPersonalWeek")
+                and (isinstance(result.get("GuildData"), dict)
+                     or (route == "GuildHandler.GuildMemberCheckIn" and accepted_member))):
+            # A guild query can establish a new week without supplying its personal tasks.
+            # Discard last week's rows so later quest deltas only populate confirmed progress.
+            from .guild_quests import weekly_catalog
+            identifiers = weekly_catalog()["personal"]
+            rows = (state.get("QuestContainer") or {}).get("Quests")
+            if isinstance(rows, list):
+                rows[:] = [row for row in rows if not isinstance(row, dict) or row.get("StaticID") not in identifiers]
+            self.runtime["weeklyPersonalWeek"] = week
+            self.runtime["weeklyPersonalPartial"] = True
+            self.runtime.pop("weeklyUncertain", None)
+            self.client._apply_quest_updates(result)
         # Public tier progress appears both at the top level and inside Results.
         # Replace by StaticID only within the active guild and server week.
         parts = [result] + [part for part in result.get("Results") or [] if isinstance(part, dict)]
@@ -480,7 +483,10 @@ class GuildService:
             target[:] = [row for row in target if row.get("StaticID") not in identifiers]
             target.extend(deepcopy(quests))
             self.client._apply_quest_updates({"Quests": result.get("Quests") or []})
+            if week != self.runtime.get("weeklyPersonalWeek"):
+                self.runtime.pop("weeklyUncertain", None)
             self.runtime["weeklyPersonalWeek"] = week
+            self.runtime.pop("weeklyPersonalPartial", None)
         # GuildQuestList is the complete tier list on this particular response.
         public = result.get("GuildQuestList")
         guild = self.client.account_state.get("GuildData")

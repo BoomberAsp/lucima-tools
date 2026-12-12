@@ -20,7 +20,7 @@ from . import appcore
 from . import config
 from . import redeem_codes
 from .encyclopedia_resources import resource_config as encyclopedia_resource_config
-from .encyclopedia import EncyclopediaError, service as encyclopedia_service
+from .encyclopedia import EncyclopediaError, service as encyclopedia_service, bond_service as bond_encyclopedia_service
 from .updater import UpdateError, service as update_service
 from .resource_update import service as resource_service
 from . import runtime_data as resources
@@ -60,6 +60,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
     if method == "POST":
         if path == "/api/encyclopedia/check":
             return encyclopedia_service.check(force=body.get("force") is True)
+        if path == "/api/encyclopedia/bonds/check":
+            return bond_encyclopedia_service.check(force=body.get("force") is True)
         if path == "/api/resources/check":
             return resource_service.request_check()
         if path == "/api/login":
@@ -87,36 +89,73 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.customized_equip_ep(body.get("account"), body.get("action"), body)
         if path == "/api/store/buy":
             return appcore.store_buy_ep(body.get("account"), body.get("picks", []))
+        if path == "/api/activity-store/buy":
+            return appcore.activity_store_buy(body.get("account"), body.get("storeId"), body.get("itemId"),
+                                             body.get("count"), body.get("startMs"), picks=body.get("picks"))
+        if path == "/api/equipment-sale/batch/start":
+            return appcore.start_drop_batch(body.get("account"), body.get("rule"))
+        if path == "/api/equipment-sale/batch/finish":
+            return appcore.finish_drop_batch(body.get("account"), body.get("batchId"))
+        if path in ("/api/equipment-sale/preview", "/api/equipment-sale/sell"):
+            return appcore.equipment_sale_action(body.get("account"), body.get("rule"),
+                execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
+        if path in ("/api/inventory-sale/preview", "/api/inventory-sale/sell"):
+            return appcore.inventory_sale_action(body.get("account"), body.get("kind"), body.get("rule"),
+                execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
         if path == "/api/sweep/run":
             return appcore.sweep_run(body.get("account"), body["sceneId"], body["teamId"],
-                                     body.get("quick", True))
+                                     body.get("quick", True), body.get("saleRule"), body.get("batchId"))
         if path == "/api/activity/run":
             urgent_modes = (body.get("urgentSpecializations")
                             if "urgentSpecializations" in body
                             else body.get("urgentSpecialization"))
             return appcore.activity_run(body.get("account"), body["sceneId"], body["teamId"],
                                         body.get("supportCuid"), body.get("quick", True),
-                                        urgent_modes)
+                                        urgent_modes, body.get("saleRule"), body.get("batchId"),
+                                        body.get("reserveUrgent") is True)
+        if path == "/api/activity/rewards/claim":
+            return appcore.activity_claim_rewards(body.get("account"), body.get("kind"))
         if path == "/api/activity/progress/run":
             return appcore.activity_progress_run(body.get("account"), body.get("family"),
-                                                 body.get("teamId"), body.get("supportCuid"))
+                                                 body.get("teamId"), body.get("supportCuid"), body.get("saleRule"))
         if path == "/api/activity/progress/cancel":
             return appcore.activity_progress_cancel(body.get("account"))
+        if path == "/api/main-story/run":
+            return appcore.main_story_run(body.get("account"), body.get("teamId"), body.get("supportCuid"),
+                                          body.get("includeSide") is True, replay_incomplete=body.get("replayIncomplete") is True,
+                                          sale_rule=body.get("saleRule"))
+        if path == "/api/main-story/cancel":
+            return appcore.main_story_cancel(body.get("account"))
+        if path == "/api/main-story/rewards":
+            return appcore.main_story_rewards(body.get("account"))
+        if path == '/api/gacha/selection':
+            return appcore.gacha_selection(body)
+        if path == '/api/gacha/milestones/claim':
+            return appcore.gacha_claim_milestones(body.get('account'), body.get('poolId'))
+        if path == '/api/gacha/start':
+            return appcore.gacha_start(body.get('account'), body.get('params'), body.get('requestId'))
+        if path == '/api/gacha/cancel':
+            return appcore.gacha_cancel(body.get('account'), body.get('id'))
+        if path == '/api/gacha/history/sync':
+            return appcore.gacha_history_sync(body.get('account'))
         if path == "/api/activity/urgent/clear":
             return appcore.activity_clear_urgent(
-                body.get("account"), body["teamId"], body.get("supportCuid"))
-        if path == "/api/abyss/config":
+                body.get("account"), body["teamId"], body.get("supportCuid"), body.get("saleRule"), body.get("batchId"))
+        if path in ("/api/abyss/config", "/api/abyss/run"):
             waves = body.get("waves")
             if waves is None:
                 waves = {"upper": body.get("upper"), "lower": body.get("lower")}
-            return appcore.abyss_set(
-                body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False))
-        if path == "/api/abyss/run":
-            waves = body.get("waves")
-            if waves is None:
-                waves = {"upper": body.get("upper"), "lower": body.get("lower")}
-            return appcore.abyss_run(
-                body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False))
+            action = appcore.abyss_set if path.endswith("/config") else appcore.abyss_run
+            mode = body.get("mode", "challenge")
+            if mode not in ("challenge", "repeat"):
+                raise appcore.ApiError(400, "未知深渊模式")
+            kwargs = {}
+            if mode == "repeat":
+                kwargs = {"repeat": True, "repeat_count": body.get("repeatCount", appcore.ABYSS_DEFAULT_REPEAT_COUNT),
+                          "stop_when_affinity_maxed": body.get("stopWhenAffinityMaxed", True)}
+            elif "repeatCount" in body or "stopWhenAffinityMaxed" in body:
+                raise appcore.ApiError(400, "仅重复战斗支持次数与亲密度选项")
+            return action(body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False), **kwargs)
         if path == "/api/abyss/cancel":
             return appcore.abyss_cancel(body.get("account"))
         if path == "/api/abyss/rewards":
@@ -127,12 +166,6 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.guild_action(body.get("account"), body.get("action"), body)
         if path == "/api/guild/store/buy":
             return appcore.guild_store_buy(body.get('account'), body)
-        if path == "/api/guild/quests/query":
-            return appcore.guild_quests_query(body.get("account"))
-        if path == "/api/guild/quests/start":
-            return appcore.guild_quests_start(body.get("account"), body)
-        if path == "/api/guild/quests/cancel":
-            return appcore.guild_quests_cancel(body.get("account"), body.get("id"))
         if path == "/api/support/favorite":
             return appcore.support_fav_add(body.get("account"), body["cuid"])
         if path == "/api/support/unfavorite":
@@ -206,12 +239,12 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
                                     body.get("data"), body.get("useAuth", True),
                                     body.get("pass"))
     elif method == "GET":
-        if path == "/api/guild/quests":
-            return appcore.guild_quests_status(query.get("account"), query.get("id"))
         if path == "/api/accounts":
             return appcore.list_accounts()
         if path == "/api/status":
             return appcore.status(query.get("account"))
+        if path == "/api/mail/options":
+            return appcore.mailbox_options(query.get("account"), query.get("refresh") == "1")
         if path == "/api/roster":
             return appcore.roster(query.get("account"))
         if path == "/api/inventory":
@@ -228,14 +261,32 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.sweep_options(query.get("account"), query.get("kind") or "hunt")
         if path == "/api/store/options":
             return appcore.store_options(query.get("account"))
+        if path == "/api/activity/rewards/options":
+            return appcore.activity_rewards_options(query.get("account"))
         if path == "/api/activity/options":
             return appcore.activity_options(query.get("account"))
+        if path == "/api/main-story/options":
+            return appcore.main_story_options(query.get("account"), query.get("includeSide") == "1",
+                                              replay_incomplete=query.get("replayIncomplete") == "1")
+        if path == "/api/activity/supports":
+            return appcore.activity_supports(query.get("account"))
         if path == "/api/abyss/options":
             return appcore.abyss_options(query.get("account"))
         if path == "/api/arena/options":
             return appcore.arena_options(query.get("account"))
         if path == '/api/voting/options':
             return appcore.voting_options(query.get('account'))
+        if path == '/api/anniversary/options':
+            return appcore.anniversary_options(query.get('account'))
+        if path == '/api/activity-store/options':
+            return appcore.activity_store_options(query.get('account'))
+        if path == '/api/gacha/options':
+            return appcore.gacha_options(query.get('account'))
+        if path == '/api/gacha/history':
+            return appcore.gacha_history(query.get('account'), query.get('category', 'normal'),
+                                         query.get('kind', 'role'), query.get('page', 1),
+                                         show_historical_pity=query.get('showHistoricalPity') == '1',
+                                         show_off_banner=query.get('showOffBanner') != '0')
         if path == "/api/config":
             return appcore.get_config()
         if path == "/api/preferences":
@@ -261,6 +312,10 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return encyclopedia_resource_config()
         if path == "/api/encyclopedia/catalog":
             return encyclopedia_service.catalog()
+        if path == "/api/encyclopedia/bonds/catalog":
+            return bond_encyclopedia_service.catalog()
+        if path == "/api/encyclopedia/bonds/detail":
+            return bond_encyclopedia_service.detail(query.get("version"), query.get("id"))
         if path == "/api/encyclopedia/detail":
             return encyclopedia_service.detail(query.get("version"), query.get("id"))
         if path == "/api/logs":
@@ -341,6 +396,13 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str):
         parsed = urlparse(self.path)
         path = parsed.path
+        if method == "GET" and path.startswith("/api/encyclopedia/bonds/objects/"):
+            try:
+                data, ctype = bond_encyclopedia_service.object(path.removeprefix("/api/encyclopedia/bonds/objects/"))
+                self._send_bytes(data, ctype, immutable=True)
+            except EncyclopediaError as error:
+                self._send_json({"detail": str(error)}, 503)
+            return
         if method == "GET" and path.startswith("/api/encyclopedia/objects/"):
             try:
                 data, ctype = encyclopedia_service.object(path.removeprefix("/api/encyclopedia/objects/"))
@@ -360,7 +422,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(result)
                 # 日志增量接口由每个在线页面持续轮询；正常响应没有诊断价值，
                 # 记录它只会刷屏并挤掉真正有用的开发者日志。异常仍走下方分支记录。
-                if path not in {"/api/logs/auto", "/api/inventory", "/api/dev/history", "/api/update/status", "/api/resources/status", "/api/guild/quests"}:
+                if path not in {"/api/logs/auto", "/api/inventory", "/api/dev/history", "/api/update/status", "/api/resources/status"}:
                     log.info("%s %s -> 200", method, path)
             except EncyclopediaError as e:
                 self._send_json({"detail": str(e)}, 503)

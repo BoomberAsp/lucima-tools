@@ -19,7 +19,11 @@ class PortalError(Exception):
     pass
 
 
-class PortalAuthorizationRejected(PortalError):
+class PortalCredentialError(PortalError):
+    """门户已拒绝凭证，或本机缺少续期所需的凭证。"""
+
+
+class PortalAuthorizationRejected(PortalCredentialError):
     """The renewal endpoint explicitly rejected the credential."""
 
 
@@ -41,15 +45,20 @@ def _headers(device_id: str) -> dict[str, str]:
     }
 
 
-def _response_json(response: httpx.Response, stage: str, *, renewal: bool = False) -> dict:
+def _response_json(response: httpx.Response, stage: str, *, refreshing: bool) -> dict:
+    if refreshing and response.status_code == 401 and not response.content:
+        raise PortalCredentialError(f"{stage}凭证已失效")
     try:
         body = response.json()
     except Exception as error:
         raise PortalError(f"{stage}返回非 JSON（HTTP {response.status_code}）") from error
     if not isinstance(body, dict):
         raise PortalError(f"{stage}响应格式无效")
-    if renewal and response.status_code == 401:
+    if refreshing and response.status_code == 401:
         raise PortalAuthorizationRejected("门户拒绝续期凭证")
+    if (refreshing and response.status_code in (200, 400, 403)
+            and body.get("error") in ("invalid_grant", "invalid_token")):
+        raise PortalAuthorizationRejected(f"{stage}凭证已失效")
     if response.is_error:
         message = body.get("message") or body.get("msg") or f"HTTP {response.status_code}"
         raise PortalError(f"{stage}失败：{message}")
@@ -80,7 +89,7 @@ def _post_json(
                 continue
             log.info("[portal<-] %s HTTP %s response body suppressed (login), %d bytes",
                      stage, response.status_code, len(getattr(response, "content", b"")))
-            return _response_json(response, stage, renewal=url == config.PORTAL_V2_REFRESH)
+            return _response_json(response, stage, refreshing=url == config.PORTAL_V2_REFRESH)
         except (httpx.ConnectError, httpx.TimeoutException) as error:
             last_error = error
             if attempt + 1 < attempts:
@@ -168,9 +177,9 @@ def portal_refresh_v2(auth: dict) -> dict:
     refresh_token = str(auth.get("refresh_token") or "")
     device_id = str(auth.get("device_id") or "")
     if not refresh_token:
-        raise PortalError("本地凭证没有 Refresh Token")
+        raise PortalCredentialError("本地凭证没有 Refresh Token")
     if not device_id:
-        raise PortalError("本地凭证没有设备 ID")
+        raise PortalCredentialError("本地凭证没有设备 ID")
 
     headers = _headers(device_id)
     headers["Authorization"] = f"Bearer {refresh_token}"
@@ -188,7 +197,7 @@ def portal_refresh_v2(auth: dict) -> dict:
 
     data = result.get("data")
     if not isinstance(data, dict):
-        data = {}
+        raise PortalError("登录令牌续期响应格式无效")
     access_token = data.get("accessToken")
     new_refresh_token = data.get("refreshToken") or refresh_token
     if not isinstance(access_token, str) or not access_token:

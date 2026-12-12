@@ -51,6 +51,22 @@ def prepare_avatars(ark2_root, bundle):
 
 def build_release(args):
     pool = args.output.resolve()
+    if getattr(args, "collection", "characters") == "bonds":
+        from bond_encyclopedia_release import collect_bond_release
+        from build_bond_encyclopedia import build as build_bonds
+        if args.from_existing:
+            release = collect_bond_release(pool)
+            save_plan(release, pool / ".bond-release-plan.json")
+        else:
+            if not args.version:
+                raise ValueError("Specify a new resource version with --version")
+            report = build_bonds(args.ark2_root.resolve(), pool, args.version)
+            atomic_write(args.work_dir.resolve() / ("bonds-" + args.version) / "data.json", json_bytes(report))
+            release = collect_bond_release(pool)
+        print(f"羁绊构建校验通过：{release.counts['bonds']} 张资料及成品图鉴", flush=True)
+        print("发布计划：" + str(pool / ".bond-release-plan.json"), flush=True)
+        print("本地构建完成；未上传云端。", flush=True)
+        return release
     if args.from_existing:
         release = collect_release(pool, version=args.version, cards=args.cards)
     else:
@@ -66,7 +82,7 @@ def build_release(args):
             print("源资料缺少头像：" + ", ".join(missing), flush=True)
         print("[2/4] 整理图鉴媒体" + ("（复用现有媒体清单）" if args.reuse_media else ""), flush=True)
         if not args.reuse_media:
-            report = stage_cdn(source, pool, args.version)
+            report = stage_cdn(source, pool, args.version, source_gaps=getattr(args, "source_gaps", None))
             atomic_write(work / "media.json", json_bytes(report))
         print("[3/4] 生成云端资料", flush=True)
         report = build_cloud(bundle, pool, avatars, args.version)
@@ -89,10 +105,13 @@ def build_release(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="New resource version; independent of the application version")
+    parser.add_argument("--collection", choices=("characters", "bonds"), default="characters")
     parser.add_argument("--ark2-root", type=Path, default=ROOT.parent / "ark2")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK)
     parser.add_argument("--cards", action="store_true", help="Also build and publish the full finished-card collection")
+    parser.add_argument("--source-gaps", type=Path,
+                        help="Catalog-bound official missing skill image report; all other missing media still fail")
     parser.add_argument("--reuse-media", action="store_true", help="Reuse the existing media manifest for a data-only update")
     parser.add_argument("--from-existing", action="store_true", help="Only validate existing output and regenerate its publication plan")
     args = parser.parse_args()
