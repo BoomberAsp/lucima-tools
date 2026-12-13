@@ -1,6 +1,7 @@
 """Bounded QQ operations using the existing authenticated game client."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -8,6 +9,7 @@ import unicodedata
 from pathlib import Path
 
 from . import bot_shop_purchase as purchases
+from . import bot_shop_policy as policy_check
 from .game_client import GameError, TaskDeferred
 from .runtime_data import pinned
 
@@ -236,7 +238,14 @@ def secret_hits(result, scheme, options):
     return matches
 
 
-def refresh_shop(client, task, cancel, order=(1, "free"), scheme=None, targets=(), *, prepare=None, options=None):
+def shelf_identity(records):
+    # Buying a slot changes BuyCount, not the identity of the equipment shelf.
+    ids = [[row.get(k) for k in ("_id", "LastResetTime", "StaticID", "DropResult")] for row in records]
+    return hashlib.sha256(json.dumps(ids, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def refresh_shop(client, task, cancel, order=(1, "free"), scheme=None, targets=(), *, prepare=None,
+                 options=None, report=None):
     from .tasks import (
         UnknownEquipmentError, _equipment_matches_in_shelf, _record_goods_sid, _secret_shop_records,
         item_name, secret_shop_next_free, shop_reset,
@@ -249,28 +258,43 @@ def refresh_shop(client, task, cancel, order=(1, "free"), scheme=None, targets=(
     next_free = secret_shop_next_free(client.account_state or {})
     cooling = next_free is not None and next_free > time.time() * 1000
     ledger = purchases.Purchases()
+    if report is not None:
+        report.update(refreshes=0, nextFreeMs=next_free, items=ledger.obtained, costs=ledger.debits)
+        if targets:
+            verified = policy_check.rules(client, json.loads(SECRET_SHOP_QUOTE.read_bytes()))
+            if not verified:
+                return "quote_unavailable", ["自动购买的金币价无法核实，托管已暂停。"]
+            ledger.gold_prices = verified["gold"]
     if prepare is not None and (targets or not cooling):
         prepare()
     if cancel.is_set():
         return "cancelled", []
     current_records = _secret_shop_records(client.account_state or {})
+    seen = report is not None and report.pop("seen", None) == shelf_identity(current_records)
     if targets and (stop := ledger.buy(client, current_records, targets, cancel)):
         return stop, [ledger.summary(), "当前货架购买未完整确认，未刷新。"]
 
     def cooldown_result(message):
         details = [message, ledger.summary()]
-        if scheme:
+        if scheme and not seen:
             try:
                 cards = _equipment_matches_in_shelf(current_records, scheme)
             except UnknownEquipmentError:
-                return ("partial" if ledger.count else "skipped"), [*details, "当前货架的装备数据待核对。"]
+                return ("partial" if ledger.count or report is not None else "skipped"), [*details, "当前货架的装备数据待核对。"]
             current = {"records": current_records, "legendaryMatches": cards}
             if matches := secret_hits(current, scheme, options):
+                if report is not None:
+                    report["hitShelf"] = shelf_identity(current_records)
                 return "shop_hit", [*details, *matches]
         return ("ok" if ledger.count else "skipped"), details
 
     if cooling:
         return cooldown_result(f"申请 {count} 次，实际刷新 0 次。免费额度仍在冷却。")
+    if report is not None and scheme and current_records:
+        # Do not replace a matching shelf when a filter is first enabled.
+        previous = cooldown_result("当前货架有匹配装备，未刷新。")
+        if previous[0] in {"shop_hit", "partial"}:
+            return previous
     result = shop_reset(client, use_gold=False, auto_buy_sids=[], equipment_scheme=scheme)
     if not result.get("ok") and str(result.get("error", "")).replace(" ", "").casefold() == "cantreset":
         return cooldown_result("游戏返回免费刷新未就绪。")
@@ -282,12 +306,17 @@ def refresh_shop(client, task, cancel, order=(1, "free"), scheme=None, targets=(
     if result.get("costItems"):
         return "unexpected_cost", [details[0], ledger.summary(), *details[1:]]
     if records and result.get("ok"):
+        if report is not None:
+            report["refreshes"] = 1
+            report["nextFreeMs"] = secret_shop_next_free({"StoreRecordContainer": {"Records": records}})
         stop = ledger.buy(client, records, targets, cancel) if targets else None
         summary = ledger.summary() if targets else "自动购买 0 件。"
         if stop:
             return stop, [details[0], summary, "部分购买结算待核对，后续交易已停止。"]
         matches = secret_hits(result, scheme, options)
         if matches:
+            if report is not None:
+                report["hitShelf"] = shelf_identity(records)
             return "shop_hit", [details[0], summary, *matches]
         return "ok", [details[0], summary, *details[1:]]
     return "unconfirmed", ["游戏未返回可确认的秘密商店新货架。", ledger.summary()]
@@ -297,8 +326,10 @@ def refresh_secret_paid(client, args, cancel, progress, *, options=None):
     from .tasks import _item_count, shop_reset
 
     count, quote, limits, scheme, targets = args
-    if (client.login_version, client.login_catalog) != (quote["gameVersion"], quote["catalog"]):
-        return "quote_unavailable", ["游戏版本或资源目录已变化，本次未提交钻石刷新。"]
+    verified = policy_check.rules(client, quote)
+    if not verified:
+        return "quote_unavailable", ["当前商店规则无法核实，本次未提交钻石刷新。"]
+    limits = verified["secret"]
     state = client.account_state or {}
     vip, save = state.get("VIPInfo"), state.get("AccountSaveData")
     level = vip.get("LV") if isinstance(vip, dict) else None
@@ -356,8 +387,9 @@ def refresh_star_source(client, args, cancel, progress, *, options=None):
     from .tasks import _item_count, item_name, star_source_query, star_source_refresh
 
     count, quote, scheme = args
-    if (client.login_version, client.login_catalog) != (quote["gameVersion"], quote["catalog"]):
-        return "quote_unavailable", ["星源商店报价对应的游戏版本已变化。"]
+    verified = policy_check.rules(client, quote)
+    if not verified or verified["equipment"] != quote.get("equipment"):
+        return "quote_unavailable", ["星源商店规则无法核实，未提交刷新。"]
     currency, unit = quote["refresh"]["currency"], quote["refresh"]["amount"]
     initial = star_source_query(client)
     used = initial.get("refreshCount")
@@ -369,7 +401,10 @@ def refresh_star_source(client, args, cancel, progress, *, options=None):
         spent = f"扣除 {confirmed * unit} {item_name(currency)}" if unit else "刷新不消耗货币"
         return [f"申请 {count} 次，已确认刷新 {confirmed} 次，{spent}。"]
 
+    quota = policy_check.quota(client.account_state or {}, verified["star"], used)
     for i in range(count):
+        if quota and i >= quota[0]:
+            return ("partial" if confirmed else "skipped"), [*receipt(), "星源商店今日次数已用完。"]
         if cancel.is_set():
             return "cancelled", receipt()
         if unit and _item_count(client.account_state or {}, currency) < unit:
@@ -547,7 +582,7 @@ def abyss(client, args, cancel, progress):
 
 
 @pinned
-def run(account, task, args, cancel, progress, *, options=None):
+def run(account, task, args, cancel, progress, *, options=None, report=None):
     with account.lock, account._request_scope():
         account.require_current_day()
         if cancel.is_set():
@@ -557,7 +592,7 @@ def run(account, task, args, cancel, progress, *, options=None):
         if task == "refresh_secret":
             order, scheme, targets = args
             return refresh_shop(account.client, task, cancel, order, scheme, targets,
-                                prepare=account.prepare_guild_for_qq_locked, options=options)
+                                prepare=account.prepare_guild_for_qq_locked, options=options, report=report)
         account.prepare_guild_for_qq_locked()
         if task == "buy_shop_equipment":
             return purchases.buy_confirmed(account.client, args)

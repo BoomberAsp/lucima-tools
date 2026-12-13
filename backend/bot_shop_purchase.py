@@ -80,6 +80,8 @@ class Purchases:
     count: int = 0
     rejected: int = 0
     debits: dict = field(default_factory=dict)
+    obtained: dict = field(default_factory=dict)
+    gold_prices: dict | None = None
 
     def buy(self, client, records, wanted, cancel):
         from .tasks import _buy_payload, _record_equipment, _record_goods_sid
@@ -90,6 +92,12 @@ class Purchases:
                 continue
             if cancel.is_set():
                 return "cancelled"
+            expected = None
+            if self.gold_prices is not None:
+                expected = self.gold_prices.get(record.get("StaticID"))
+                if (not expected or record.get("Store") != "SecretShop"
+                        or record.get("CostItems") and costs(record["CostItems"]) != {"1": expected}):
+                    return "unconfirmed"
             try:
                 result = client.call("StoreHandler.BuyCommodity", _buy_payload(client, record))
             except GameMessage:
@@ -113,6 +121,14 @@ class Purchases:
                 self.debits[sid] = self.debits.get(sid, 0) + amount
             if set(amounts) - {"1"}:
                 return "unexpected_cost"
+            if expected and amounts != {"1": expected}:
+                return "unexpected_cost"
+            for row in items:
+                item = row.get("Item", {}) if isinstance(row, dict) else {}
+                if (isinstance(item, dict) and str(item.get("StaticID")) in wanted
+                        and type(item.get("Count")) is int and item["Count"] > 0):
+                    key = str(item["StaticID"])
+                    self.obtained[key] = self.obtained.get(key, 0) + item["Count"]
         return None
 
     def summary(self):
@@ -195,8 +211,10 @@ def buy_confirmed(client, order):
         equipment = _record_equipment(matches[0])
         purchase = lambda: client.call("StoreHandler.BuyCommodity", _buy_payload(client, matches[0]))
     else:
+        from .bot_shop_policy import rules
         policy = star_quote()
-        if (not policy or (client.login_version, client.login_catalog) != (policy["gameVersion"], policy["catalog"])):
+        verified = rules(client, policy)
+        if not verified or verified["equipment"] != policy.get("equipment"):
             return "skipped", ["星源商店报价已失效。"]
         source = star_source_query(client, include_shelf=True)
         shelf = source.get("shelf", [])

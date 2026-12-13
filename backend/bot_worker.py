@@ -260,12 +260,17 @@ def dispatch(request: dict, *, cancel=None, progress=None) -> dict:
                 return {"status": "ok", "auth": auth, "details": details}
             if task in extended_tasks:
                 options = []
+                report = None
+                if task == "refresh_secret" and request.get("shopAuto") is True:
+                    report = {"seen": request.get("seenShelf")}
                 status, details = bot_long_tasks.run(account, task, args, cancel or threading.Event(),
-                                                      progress or (lambda message: None), options=options)
+                                                      progress or (lambda message: None), options=options, report=report)
                 if (status in {"ok", "skipped", "cancelled"}
                         and account.client.connection_status().get("reason") == "duplicate_login"):
                     status = "duplicate_login"
                 result = {"status": status, "auth": auth, "details": details}
+                if report is not None:
+                    result["shopReport"] = report
                 if status == "shop_hit" and options:
                     result["shopOptions"] = options
                 elif task == "long_info" and status == "ok" and options:

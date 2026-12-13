@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from .runtime_data import pinned
 
 
-VIEWS = {"summary", "profile", "profile_full", "resources", "heroes", "items", "teams", "guild", "weekly", "guild_shop",
+VIEWS = {"summary", "profile", "profile_full", "resources", "heroes", "items", "teams", "guild", "weekly", "guild_shop", "shop_quote",
          "abyss_sweep", "arena", "vote", "equip_event", "guild_aid", "guild_captain", "star_source"}
 VIEW_RE = re.compile(r"([a-z_]+)(?: ([1-9][0-9]{0,2})(?: ([^\x00-\x1f]{1,32}))?)?")
 GUILD_ORDER = re.compile(r"([A-Za-z0-9_]{1,32}) ([1-9]|10) (29|30) ([1-9][0-9]{0,6})")
@@ -123,6 +123,11 @@ def view(account, args, *, illusion_quote=None):
             return ["游戏暂未提供当前装备活动状态。"]
         return [f"当前 {result['setCN'] or '未选套装'} · {result['slotCN'] or '未选部位'}",
                 "有待选副属性。" if result.get("hasCandidate") else "当前没有待选副属性。"]
+    if name == "shop_quote":
+        from .bot_shop_policy import describe
+
+        account.prepare_guild_for_qq_locked()
+        return describe(client)
     if name == "star_source":
         from .tasks import star_source_query
 
