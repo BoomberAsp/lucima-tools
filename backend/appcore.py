@@ -23,6 +23,8 @@ from . import chip_craft, config, game_clock, equipment_sale, inventory_sale
 from . import accounts, summon_history
 from . import background_timer
 from . import redeem_codes
+from . import equipment_fit, equipment_upgrade
+from .encyclopedia import service as encyclopedia_service
 from .guild import GuildService, describe_error
 from .gacha import manager as gacha_jobs, star_index
 from .logutil import log
@@ -48,6 +50,7 @@ from .tasks import (
     store_shelves, store_buy,
     item_name, _collect_items, _fmt_items, mailbox_snapshot, _query_mail, abyss_scenes, abyss_scene_effects,
     abyss_role_briefs, normalize_abyss_config, abyss_claim_rewards,
+    parse_equipment, SLOT_CN, _oid,
 )
 
 
@@ -321,6 +324,165 @@ def roster(account: str) -> dict:
     state = {**acc.client.account_state, "ItemContainer": {"Items": snapshot["items"]}}
     return {**_roster(state), "inventoryEpoch": snapshot["epoch"],
             "inventoryRevision": snapshot["revision"]}
+
+
+def _equipment_fit_account(account, *, project=False):
+    if not isinstance(account, str) or not account:
+        raise ApiError(401, "请先登录账号")
+    acc = _require(account, allow_disconnected=True)
+    if project:
+        client = acc.client
+        with getattr(client, "_call_serial_lock", nullcontext()):
+            snapshot = equipment_upgrade.snapshot(client)
+        if accounts.get(account) is not acc:
+            raise ApiError(409, "当前账号已变化，请重新选择装备")
+        if not (connection_status(account) or {}).get("connected", False):
+            snapshot["incomplete"] = True
+        return snapshot
+    state = acc.client.account_state
+    if not isinstance(state, dict) or not state:
+        raise ApiError(401, "账号装备和角色尚未加载")
+    return state
+
+
+def _fit_account_equipment(state):
+    rows = (state.get("EquipmentContainer") or {}).get("Datas")
+    if not isinstance(rows, list):
+        raise ApiError(409, "已有装备尚未同步，请刷新账号资料")
+    return [row for row in rows if isinstance(row, dict) and _oid(row.get("_id"))]
+
+
+def equipment_fit_items(account, level="", slot="", page="1", *, set_id="", rarity="", sort="level", page_size=24):
+    state = _equipment_fit_account(account)
+    references = resources.read_json("backend/equip_ref.json", {})
+    options = equipment_fit.inventory_filter_options(references)
+    try:
+        level = int(level) if level else None
+        rarity = int(rarity) if rarity not in ("", None) else None
+        page = int(page)
+    except (ValueError, TypeError):
+        raise ApiError(400, "装备筛选参数无效") from None
+    sort = sort or "level"
+    if (level is not None and level not in options["levels"]
+            or rarity is not None and rarity not in {option["value"] for option in options["rarities"]}
+            or set_id and set_id not in {option["value"] for option in options["sets"]}
+            or slot and slot not in SLOT_CN or page < 1 or sort not in equipment_fit.INVENTORY_SORT_ORDERS):
+        raise ApiError(400, "装备筛选参数无效")
+    players = {_oid(role.get("_id")): role.get("StaticID")
+               for role in (state.get("RoleDataContainer") or {}).get("Roles", []) if isinstance(role, dict)}
+    matches = []
+    for item in _fit_account_equipment(state):
+        ref = references.get(item.get("StaticID"), {})
+        item_level = ref.get("level")
+        if item_level is None or (level is not None and level != item_level):
+            continue
+        item_set = item.get("Set")
+        if (slot and ref.get("slot") != slot
+                or set_id and equipment_fit.SET_ALIASES.get(item_set, item_set) != set_id
+                or rarity is not None and item.get("ClassLV") != rarity):
+            continue
+        matches.append((item_level, item))
+    matches.sort(key=lambda pair: (-pair[0], str(pair[1].get("StaticID", "")), str(_oid(pair[1]["_id"]))))
+    if sort != "level":
+        field, direction = sort.split("-")
+        matches.sort(key=lambda pair: equipment_fit.inventory_sort_key(field, direction == "desc", pair[1]))
+    page = min(page, max(1, (len(matches) + page_size - 1) // page_size))
+    result = []
+    for _, raw in matches[(page - 1) * page_size:page * page_size]:
+        wearer = _oid(raw.get("EquipRole"))
+        role_id = players.get(wearer)
+        card = parse_equipment(raw)
+        if not card["subPropsKnown"]:
+            card["auxScore"] = None
+        obtained_at, estimated = equipment_fit.inventory_obtained_time(raw)
+        result.append({"instanceId": str(_oid(raw["_id"])), "card": card,
+                       "enhanceCount": equipment_fit.inventory_enhance_count(raw),
+                       "obtainedAt": obtained_at, "obtainedAtEstimated": estimated,
+                       "wearer": item_name(role_id) if role_id else ("已穿戴" if wearer else None)})
+    return {"items": result, "total": len(matches), "page": page, "pageSize": page_size, "filters": options}
+
+
+def equipment_fit_rank(body):
+    if not isinstance(body, dict):
+        raise ApiError(400, "装备推荐参数无效")
+    scope = body.get("candidateScope", "all")
+    equipment = body.get("equipment")
+    mode = body.get("mode", "fit")
+    sort = body.get("sort", "upgrade" if mode == "upgrade" else "combined")
+    if mode not in ("fit", "upgrade") or body.get("scenarioId", "general") != "general":
+        raise ApiError(400, "装备推荐模式或场景无效")
+    if mode == "upgrade" and (scope != "owned" or sort != "upgrade"):
+        raise ApiError(400, "换装收益仅支持已拥有角色")
+    if mode == "fit" and sort not in equipment_fit.FIT_SORTS:
+        raise ApiError(400, "适配排行排序无效")
+    if scope not in ("all", "owned") or not isinstance(equipment, dict):
+        raise ApiError(400, "装备推荐参数无效")
+    source = equipment.get("source", "card")
+    if source not in ("card", "inventory"):
+        raise ApiError(400, "装备来源无效")
+
+    state = None
+    if scope == "owned" or source == "inventory":
+        state = _equipment_fit_account(body.get("account"), project=mode == "upgrade")
+    owned = None
+    if scope == "owned":
+        roster = (state.get("RoleDataContainer") or {}).get("Roles")
+        if not isinstance(roster, list):
+            raise ApiError(409, "已拥有角色尚未同步，请刷新账号资料")
+        owned = {role["StaticID"] for role in roster if isinstance(role, dict) and isinstance(role.get("StaticID"), str)}
+    card = instance = None
+    if source == "inventory":
+        instance = equipment.get("instanceId")
+        if not isinstance(instance, str) or not 0 < len(instance) <= 96:
+            raise ApiError(400, "装备实例 ID 无效")
+        raw = next((row for row in _fit_account_equipment(state) if str(_oid(row["_id"])) == instance), None)
+        if raw is None:
+            raise ApiError(404, "当前账号中找不到该装备，请重新选择")
+        card = parse_equipment(raw)
+        equipment = equipment_fit.card_input(card)
+
+    try:
+        fit = equipment_fit.engine()
+        item = fit.prepare(equipment)
+    except ValueError as error:
+        raise ApiError(400, str(error)) from None
+
+    catalog = encyclopedia_service.catalog()
+    catalog_rows = {row["id"]: row for row in catalog.get("characters", [])}
+    known_roles = fit.catalog_ids | catalog_rows.keys()
+    candidates = known_roles if owned is None else owned
+    if item.slot and (item.rolls or item.set_id or (item.slot in equipment_fit.ACCESSORY_MAIN and item.main)):
+        rows, evaluated = fit.ranking(item, tuple(sorted(known_roles | candidates)))
+    else:
+        rows, evaluated = [], set()
+    evaluated_count = len(evaluated & candidates)
+    issues = list(item.issues)
+    extra = {}
+    resolved = mode
+    if sort == "usage" and not item.rolls:
+        sort = "fit"
+        issues.append("usage_unavailable")
+    rows = equipment_fit.ordered_rows([row for row in rows if row["roleId"] in candidates], sort)
+    if mode == "upgrade":
+        new = equipment_upgrade.candidate(item, equipment)
+        if new is None or state.get("incomplete") or not {"EquipmentContainer", "Artifacts"} <= state.keys():
+            resolved, sort = "fit", "fit"
+            issues.append("candidate_incomplete" if new is None else "snapshot_incomplete")
+        else:
+            rows, extra = equipment_upgrade.compare(fit, rows, state, item.slot, new, instance)
+    output = []
+    for row in rows:
+        role_id = row["roleId"]
+        display = catalog_rows.get(role_id, {})
+        output.append({**row, "rank": len(output) + 1, "name": display.get("name") or item_name(role_id),
+                       "avatar": avatar_url(role_id) or display.get("avatar") or None})
+    status = "partial" if issues or extra.get("pendingCount") else "ready"
+    if not output:
+        status = "empty" if evaluated_count or not candidates else "unavailable"
+    return {"requestedMode": mode, "resolvedMode": resolved, "sort": sort, **extra, **fit.versions, "status": status,
+            "issues": issues, "inputPrecision": item.precision, "evaluatedCount": evaluated_count,
+            "unevaluatedCount": len(candidates) - evaluated_count, "rows": output,
+            **({"equipmentCard": card} if card is not None else {})}
 
 
 # ---------- bootstrap / 登录 ----------

@@ -1,0 +1,195 @@
+{
+  "version": "2",
+  "variants": {
+    "fastCrit": {
+      "base": "critical", "label": "高速暴击",
+      "weights": {"SpeedValue": 0.96, "AttackRate": 0.85},
+      "preferred": [["Speed","Critical"],["Speed","Penetration"],["Speed","Immunity"]]
+    },
+    "burst": {
+      "base": "critical", "label": "爆发输出",
+      "weights": {"AttackRate": 1, "SpeedValue": 0.35, "EffectHitRate": 0.05}
+    },
+    "bruiser": {
+      "base": "critical", "label": "攻血战士",
+      "weights": {"HPRate": 0.88, "HPValue": 0.75, "DefenceRate": 0.55, "DefenceValue": 0.5, "SpeedValue": 0.45},
+      "preferred": [["Lifesteal","Immunity"],["Counter","Penetration"],["Counter","Immunity"]]
+    },
+    "guaranteed": {
+      "base": "critical", "label": "必暴输出",
+      "weights": {"CriticalRate": 0, "HPRate": 0.5, "HPValue": 0.4},
+      "preferred": [["Destruction","Penetration"],["Destruction","Immunity"],["Counter","Penetration"]]
+    },
+    "dot": {
+      "base": "noncritical", "label": "高速异常输出",
+      "weights": {"EffectHitRate": 1, "SpeedValue": 1, "HPRate": 0.65},
+      "preferred": [["Speed","Hit"],["Speed","Immunity"],["Attack","Hit"]],
+      "main": {"ring": [["EffectHitRate","AttackRate"],["HPRate"]]}
+    },
+    "additional": {
+      "base": "noncritical", "label": "追加伤害输出",
+      "weights": {"CriticalRate": 0.45, "CriticalDamageRate": 0.45, "SpeedValue": 0.8}
+    },
+    "hybrid": {
+      "base": "opener", "label": "控场兼输出",
+      "weights": {"CriticalRate": 0.8, "CriticalDamageRate": 0.75, "AttackRate": 0.8, "AttackValue": 0.6},
+      "main": {"necklace": [["CriticalRate","CriticalDamageRate"],["AttackRate","HPRate"]], "ring": [["EffectHitRate","AttackRate"],["HPRate"]]}
+    },
+    "control": {
+      "base": "opener", "label": "生存控场",
+      "weights": {"HPRate": 0.95, "HPValue": 0.8, "DefenceRate": 0.75, "DefenceValue": 0.65, "SpeedValue": 0.8},
+      "requiredMain": {},
+      "main": {"ring": [["HPRate","EffectHitRate"],["DefenceRate","ResistanceRate"]], "boots": [["SpeedValue","HPRate"],["DefenceRate"]]}
+    },
+    "speed": {
+      "base": "opener", "label": "极限一速",
+      "weights": {"SpeedValue": 1, "HPRate": 0.25, "EffectHitRate": 0.45, "DefenceRate": 0.2}
+    },
+    "push": {
+      "base": "support", "label": "高速拉条",
+      "weights": {"ResistanceRate": 0.5, "HPRate": 0.7},
+      "requiredMain": {"boots": ["SpeedValue"]}
+    },
+    "cleanse": {
+      "base": "support", "label": "高速净化",
+      "weights": {"ResistanceRate": 0.95, "DefenceRate": 0.6}
+    },
+    "resist": {
+      "base": "support", "label": "抗性辅助",
+      "weights": {"ResistanceRate": 1, "SpeedValue": 0.8},
+      "preferred": [["Speed","Resist"],["Resist","Resist","Immunity"],["Resist","Resist","Resist"]]
+    },
+    "tank": {
+      "base": "support", "label": "生存承伤",
+      "weights": {"ResistanceRate": 0.55, "SpeedValue": 0.45, "HPRate": 1, "DefenceRate": 0.9},
+      "preferred": [["Health","Health","Health"],["Health","Defense","Immunity"],["Health","Defense","Resist"]]
+    },
+    "counterHP": {
+      "base": "health", "label": "生命反击战士",
+      "weights": {"HPRate": 1, "CriticalDamageRate": 1, "CriticalRate": 1, "SpeedValue": 0.4, "DefenceRate": 0.6, "AttackRate": 0.2},
+      "preferred": [["Counter","Penetration"],["Counter","Immunity"]]
+    },
+    "counter": {
+      "base": "critical", "label": "反击战士",
+      "weights": {"SpeedValue": 0.4, "HPRate": 0.8, "HPValue": 0.65, "DefenceRate": 0.6},
+      "preferred": [["Counter","Penetration"],["Counter","Immunity"],["Counter","Health"]]
+    }
+  },
+  "templates": {
+    "critical": {
+      "label": "暴击输出",
+      "weights": {"AttackValue": 0.75, "AttackRate": 0.95, "DefenceValue": 0.1, "DefenceRate": 0.15, "HPValue": 0.15, "HPRate": 0.2, "SpeedValue": 0.65, "CriticalRate": 1, "CriticalDamageRate": 1, "EffectHitRate": 0.15, "ResistanceRate": 0.05},
+      "main": {"necklace": [["CriticalDamageRate", "CriticalRate"], ["AttackRate", "AttackValue"]], "ring": [["AttackRate"], ["AttackValue"]], "boots": [["SpeedValue", "AttackRate"], ["AttackValue"]]},
+      "preferred": [["Destruction", "Critical"], ["Destruction", "Penetration"], ["Attack", "Critical"], ["Speed", "Critical"]],
+      "alternative": [["Rage", "Penetration"], ["Speed", "Immunity"], ["Destruction", "Torrent"], ["Attack", "Pinch"]]
+    },
+    "noncritical": {
+      "label": "非暴击输出",
+      "weights": {"AttackValue": 0.75, "AttackRate": 1, "DefenceValue": 0.2, "DefenceRate": 0.3, "HPValue": 0.3, "HPRate": 0.4, "SpeedValue": 0.8, "CriticalRate": 0, "CriticalDamageRate": 0, "EffectHitRate": 0.25, "ResistanceRate": 0.1},
+      "main": {"necklace": [["AttackRate"], ["AttackValue", "HPRate"]], "ring": [["AttackRate"], ["AttackValue", "EffectHitRate", "HPRate"]], "boots": [["SpeedValue", "AttackRate"], ["AttackValue", "HPRate"]]},
+      "preferred": [["Attack", "Penetration"], ["Speed", "Hit"], ["Attack", "Torrent"]],
+      "alternative": [["Rage", "Penetration"], ["Speed", "Immunity"], ["Attack", "Pinch"]]
+    },
+    "defence": {
+      "label": "防御缩放输出",
+      "weights": {"AttackValue": 0.25, "AttackRate": 0.35, "DefenceValue": 0.8, "DefenceRate": 1, "HPValue": 0.45, "HPRate": 0.5, "SpeedValue": 0.65, "CriticalRate": 0.8, "CriticalDamageRate": 0.8, "EffectHitRate": 0.2, "ResistanceRate": 0.2},
+      "main": {"necklace": [["DefenceRate", "CriticalDamageRate", "CriticalRate"], ["DefenceValue", "HPRate"]], "ring": [["DefenceRate"], ["DefenceValue", "HPRate"]], "boots": [["DefenceRate", "SpeedValue"], ["DefenceValue", "HPRate"]]},
+      "preferred": [["Speed", "Defense"], ["Destruction", "Defense"], ["Defense", "Defense", "Critical"]],
+      "alternative": [["Counter", "Defense"], ["Lifesteal", "Defense"], ["Defense", "Health", "Immunity"], ["Destruction", "Penetration"]]
+    },
+    "health": {
+      "label": "生命缩放输出",
+      "weights": {"AttackValue": 0.3, "AttackRate": 0.4, "DefenceValue": 0.3, "DefenceRate": 0.35, "HPValue": 0.8, "HPRate": 1, "SpeedValue": 0.65, "CriticalRate": 0.8, "CriticalDamageRate": 0.8, "EffectHitRate": 0.25, "ResistanceRate": 0.15},
+      "main": {"necklace": [["HPRate", "CriticalDamageRate", "CriticalRate"], ["HPValue", "DefenceRate"]], "ring": [["HPRate"], ["HPValue", "DefenceRate"]], "boots": [["HPRate", "SpeedValue"], ["HPValue", "DefenceRate"]]},
+      "preferred": [["Destruction", "Health"], ["Speed", "Health"], ["Health", "Health", "Critical"]],
+      "alternative": [["Counter", "Health"], ["Lifesteal", "Health"], ["Health", "Defense", "Immunity"], ["Destruction", "Penetration"]]
+    },
+    "opener": {
+      "label": "高速控场",
+      "weights": {"AttackValue": 0.25, "AttackRate": 0.3, "DefenceValue": 0.3, "DefenceRate": 0.45, "HPValue": 0.4, "HPRate": 0.55, "SpeedValue": 1, "CriticalRate": 0.2, "CriticalDamageRate": 0.15, "EffectHitRate": 0.9, "ResistanceRate": 0.3},
+      "main": {"necklace": [["HPRate", "DefenceRate"], ["HPValue", "DefenceValue", "AttackRate"]], "ring": [["EffectHitRate"], ["HPRate", "DefenceRate", "ResistanceRate"]], "boots": [["SpeedValue"], []]},
+      "requiredMain": {"boots": ["SpeedValue"]},
+      "preferred": [["Speed", "Hit"], ["Speed", "Immunity"]],
+      "alternative": [["Speed", "Health"], ["Speed", "Resist"], ["Speed", "Defense"], ["Revenge", "Hit"]]
+    },
+    "support": {
+      "label": "辅助续航",
+      "weights": {"AttackValue": 0.05, "AttackRate": 0.1, "DefenceValue": 0.55, "DefenceRate": 0.75, "HPValue": 0.75, "HPRate": 0.95, "SpeedValue": 1, "CriticalRate": 0.1, "CriticalDamageRate": 0.05, "EffectHitRate": 0.25, "ResistanceRate": 0.8},
+      "main": {"necklace": [["HPRate", "DefenceRate"], ["HPValue", "DefenceValue"]], "ring": [["ResistanceRate", "HPRate"], ["DefenceRate", "HPValue", "EffectHitRate"]], "boots": [["SpeedValue", "HPRate"], ["DefenceRate", "HPValue"]]},
+      "preferred": [["Speed", "Health"], ["Speed", "Resist"], ["Health", "Defense", "Resist"]],
+      "alternative": [["Speed", "Immunity"], ["Revenge", "Resist"], ["Speed", "Hit"], ["Health", "Health", "Immunity"]]
+    },
+    "fixed": {
+      "label": "固定伤害与生存",
+      "weights": {"AttackValue": 0.4, "AttackRate": 0.45, "DefenceValue": 0.5, "DefenceRate": 0.65, "HPValue": 0.65, "HPRate": 0.8, "SpeedValue": 0.9, "CriticalRate": 0.35, "CriticalDamageRate": 0.3, "EffectHitRate": 0.2, "ResistanceRate": 0.45},
+      "main": {"necklace": [["HPRate", "DefenceRate"], ["HPValue", "DefenceValue", "CriticalDamageRate"]], "ring": [["HPRate", "DefenceRate"], ["ResistanceRate", "AttackRate"]], "boots": [["SpeedValue", "HPRate"], ["DefenceRate"]]},
+      "preferred": [["Speed", "Health"], ["Speed", "Immunity"], ["Health", "Defense", "Resist"]],
+      "alternative": [["Revenge", "Health"], ["Counter", "Health"], ["Speed", "Critical"]]
+    }
+  },
+  "catalogSource": "ark2-encyclopedia-2",
+  "attackSource": "3a671465912001bde52bbefaba412099",
+  "catalogRoles": [
+    "H001", "H002", "H003", "H004", "H005", "H006", "H007", "H008", "H009", "H010", "H011", "H012",
+    "H013", "H014", "H015", "H016", "H017", "H018", "H019", "H020", "H021", "H022", "H023", "H024",
+    "H025", "H026", "H027", "H028", "H029", "H030", "H031", "H032", "H033", "H034", "H035", "H036",
+    "H037", "H038", "H039", "H040", "H041", "H042", "H043", "H044", "H045", "H046", "H047", "H048",
+    "H049", "H050", "H051", "H052", "H053", "H054", "H055", "H056", "H057", "H058", "H059", "H060",
+    "H061", "H062", "H063", "H064", "H065", "H066", "H067", "H068", "H069", "H070", "H071", "H072",
+    "H073", "H074", "H075", "H076", "H077", "H078", "H079", "H080", "H081", "H082", "H083", "H084",
+    "H085", "H086", "H087", "H088", "H089", "H090", "H091", "H092", "H093", "H094", "H095", "H096",
+    "H097", "H098", "H099", "H100", "H101", "H102", "H103", "H104", "H105", "H106", "H107", "H108",
+    "H109", "H110", "H111", "H112", "H113", "H114", "H115", "H116", "H117", "H118", "H119", "H120",
+    "H121", "H122", "H123", "H124", "H125", "H126", "H127", "H128", "H129", "H130", "H131", "H132",
+    "H133", "H134", "H135", "H136", "H137", "H138", "H139", "H140", "H141", "H142", "H143", "H144",
+    "H145", "H146", "H147", "H148", "H149", "H150", "H151", "H152", "H153", "H154", "H155", "H156",
+    "H157", "H158", "H159", "H160", "H161", "H162", "H163", "H164", "H165", "H166", "H167", "H168",
+    "H169", "H170", "H171", "H172", "H173", "H174", "H175", "H176", "H177", "H178", "H179", "H180",
+    "H181", "H182", "H183", "H184", "H185", "H186", "H187", "H188", "H189", "H190", "H191", "H192",
+    "H193", "H194", "H195", "H196", "H197", "H198", "H199", "H200", "H201", "H202", "H203", "H204",
+    "H205", "H206", "H207", "H208", "H601", "H602", "H603", "H604", "H605", "H606", "H607", "H608",
+    "H609", "H610", "H611", "H612", "H613", "H614", "H804", "H806", "H809", "H810", "H811"
+  ],
+  "baselineAttackSkills": [
+    "H001S1", "H001S2", "H001S3", "H002S1", "H002S2", "H002S3", "H003S1", "H004S1", "H004S3", "H005S1", "H005S2", "H005S3",
+    "H006S1", "H006S2", "H006S3", "H007S1", "H007S2", "H007S3", "H008S1", "H008S2", "H008S3", "H009S1", "H010S1", "H010S3",
+    "H011S1", "H011S3", "H012S1", "H012S3", "H013S1", "H013S2", "H013S3", "H014S1", "H014S2", "H014S3", "H015S1", "H016S1",
+    "H016S3", "H017S1", "H017S3", "H018S1", "H018S2", "H018S3", "H019S1", "H019S2", "H019S3", "H020S1", "H021S1", "H021S2",
+    "H021S3", "H022S1", "H022S3", "H023S1", "H024S1", "H024S3", "H025S1", "H025S3", "H026S1", "H026S2", "H027S1", "H027S2",
+    "H028S1", "H028S2", "H029S1", "H030S1", "H030S2", "H030S3", "H031S1", "H031S3", "H032S1", "H032S2", "H032S3", "H033S1",
+    "H033S2", "H033S3", "H034S1", "H035S1", "H035S3", "H036S1", "H037S1", "H037S2", "H037S3", "H038S1", "H038S2", "H038S3",
+    "H039S1", "H039S3", "H040S1", "H040S2", "H040S3", "H041S1", "H041S2", "H042S1", "H042S3", "H043S1", "H043S3", "H044S1",
+    "H045S1", "H045S2", "H046S1", "H046S3", "H047S1", "H047S2", "H047S3", "H048S1", "H048S3", "H049S1", "H050S1", "H050S3",
+    "H051S1", "H051S3", "H052S1", "H052S2", "H053S1", "H053S2", "H053S3", "H054S1", "H054S2", "H054S3", "H055S1", "H055S3",
+    "H056S1", "H056S3", "H057S1", "H057S3", "H058S1", "H058S3", "H059S1", "H059S3", "H060S1", "H060S2", "H060S3", "H061S1",
+    "H061S2", "H061S3", "H062S1", "H063S1", "H063S2", "H064S1", "H064S3", "H065S1", "H065S2", "H066S1", "H066S3", "H067S1",
+    "H067S2", "H067S3", "H068S1", "H068S2", "H068S3", "H069S1", "H069S3", "H070S1", "H070S2", "H071S1", "H072S1", "H073S1",
+    "H073S3", "H074S1", "H074S2", "H074S3", "H075S1", "H076S1", "H076S2", "H076S3", "H077S1", "H077S3", "H078S1", "H078S2",
+    "H078S3", "H079S1", "H079S3", "H080S1", "H080S2", "H081S1", "H082S1", "H082S2", "H083S1", "H083S3", "H084S1", "H084S2",
+    "H085S1", "H086S1", "H086S2", "H086S3", "H087S1", "H087S3", "H088S1", "H088S2", "H089S1", "H089S3", "H090S1", "H090S2",
+    "H090S3", "H091S1", "H091S3", "H092S1", "H092S3", "H093S1", "H093S3", "H094S1", "H094S3", "H095S1", "H095S2", "H096S1",
+    "H097S1", "H097S2", "H098S1", "H098S2", "H098S3", "H099S1", "H099S3", "H100S1", "H100S3", "H101S1", "H101S3", "H102S1",
+    "H102S3", "H103S1", "H103S3", "H104S1", "H104S3", "H105S1", "H105S3", "H106S1", "H106S3", "H107S1", "H107S2", "H107S3",
+    "H108S1", "H108S2", "H108S3", "H109S1", "H109S3", "H110S1", "H110S2", "H110S3", "H111S1", "H111S2", "H111S3", "H112S1",
+    "H112S3", "H113S1", "H113S3", "H114S1", "H115S1", "H115S3", "H116S1", "H116S3", "H117S1", "H117S2", "H117S3", "H118S1",
+    "H118S3", "H119S1", "H119S3", "H120S1", "H120S2", "H120S3", "H121S1", "H121S3", "H122S1", "H122S2", "H122S3", "H123S1",
+    "H123S3", "H124S1", "H124S3", "H125S1", "H125S3", "H126S1", "H126S3", "H127S1", "H127S3", "H128S1", "H128S2", "H128S3",
+    "H129S1", "H129S2", "H129S3", "H130S1", "H130S3", "H131S1", "H131S3", "H132S1", "H132S3", "H133S1", "H134S1", "H134S3",
+    "H135S1", "H135S2", "H135S3", "H136S1", "H136S2", "H136S3", "H137S1", "H137S3", "H138S1", "H138S3", "H139S1", "H139S3",
+    "H140S1", "H140S2", "H140S3", "H141S1", "H141S3", "H142S1", "H142S3", "H143S1", "H144S1", "H144S3", "H145S1", "H145S3",
+    "H146S1", "H146S3", "H147S1", "H147S3", "H148S1", "H148S3", "H149S1", "H149S3", "H150S1", "H151S1", "H151S2", "H151S3",
+    "H152S1", "H153S1", "H153S3", "H154S1", "H154S3", "H155S1", "H155S3", "H156S1", "H156S3", "H157S1", "H158S1", "H158S3",
+    "H159S1", "H160S1", "H160S2", "H160S3", "H161S1", "H161S3", "H162S1", "H162S3", "H163S1", "H163S2", "H164S1", "H164S2",
+    "H165S1", "H165S3", "H166S1", "H166S3", "H167S1", "H167S3", "H168S1", "H168S3", "H169S1", "H169S2", "H170S1", "H170S3",
+    "H171S1", "H171S3", "H172S1", "H172S3", "H173S1", "H173S2", "H173S3", "H174S1", "H174S3", "H175S1", "H175S3", "H176S1",
+    "H176S3", "H177S1", "H177S2", "H177S3", "H178S1", "H178S2", "H179S1", "H179S3", "H180S1", "H180S3", "H181S1", "H182S1",
+    "H182S3", "H183S1", "H183S3", "H184S1", "H184S3", "H185S1", "H186S1", "H186S3", "H187S1", "H187S3", "H188S1", "H188S2",
+    "H188S3", "H189S1", "H189S3", "H190S1", "H190S3", "H191S1", "H192S1", "H193S1", "H194S1", "H194S3", "H195S1", "H195S3",
+    "H196S1", "H197S1", "H197S2", "H198S1", "H198S3", "H199S1", "H199S3", "H200S1", "H200S3", "H201S1", "H201S3", "H202S1",
+    "H202S3", "H203S1", "H204S1", "H205S1", "H205S3", "H206S1", "H206S3", "H207S1", "H207S3", "H208S1", "H208S2", "H208S3",
+    "H601S1", "H601S2", "H601S3", "H602S1", "H602S2", "H602S3", "H603S1", "H603S2", "H604S1", "H605S1", "H605S2", "H605S3",
+    "H606S1", "H606S2", "H606S3", "H607S1", "H607S2", "H607S3", "H608S1", "H608S3", "H609S1", "H609S3", "H610S1", "H610S3",
+    "H611S1", "H612S1", "H612S2", "H612S3", "H613S1", "H614S1", "H614S2", "H614S3", "H804S1", "H804S3", "H809S1", "H809S2",
+    "H809S3", "H810S1", "H811S1", "H811S2", "H811S3"
+  ]
+}

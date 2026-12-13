@@ -17,7 +17,7 @@ from .activity_rewards import build_catalog as build_activity_rewards
 from .anniversary import build_catalog as build_anniversary_catalog
 from .gacha_milestones import build_catalog as build_gacha_milestones
 
-BUILD_VERSION = 32
+BUILD_VERSION = 33
 
 SLOTS = {"Weapon": "weapon", "Head": "helmet", "Body": "armor", "Necklace": "necklace", "Ring": "ring", "Shoes": "boots"}
 SKILL_FIELDS = ("ID", "TargetTypeFun", "SkillType", "TargetType", "TargetCamp", "NoSelf",

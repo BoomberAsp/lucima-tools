@@ -244,9 +244,16 @@ def battle_role_properties(unit, team, tables):
         for fun in artifact.functions:
             result.functions.remove(fun)
     seal = float(status_properties(unit, tables).get("SealPassive", 0) or 0) > 0
+    result.merge(permanent_skill_properties(unit, tables, sealed=seal))
+    return result
+
+
+def permanent_skill_properties(unit, tables, *, sealed=False):
+    """Direct skill properties, before evaluating any conditional functions or auras."""
+    result = LiteralProperties()
     for skill in (unit.get("Skills") or {}).get("Skills", []):
         if tables["Skill"].get(skill["StaticID"], {}).get("SkillType") == "Passive":
-            if seal:
+            if sealed:
                 continue
             result.merge(_skill_setting(unit, skill, tables))
         result.merge(_skill_setting(unit, skill, tables, passive=True))

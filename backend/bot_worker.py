@@ -110,7 +110,7 @@ def exit_with_bridge(parent_pid: int) -> None:
 
 def dispatch(request: dict, *, cancel=None, progress=None) -> dict:
     from . import accounts, appcore
-    from . import bot_long_tasks, bot_views
+    from . import bot_long_tasks, bot_queries, bot_views
     from .bot_sweep_quotes import STAGE_QUERY
     from .game_client import DuplicateLoginError, GameMessage, MaintenanceError, TaskDeferred, is_duplicate_login_message
     from .maintenance import service as maintenance
@@ -142,7 +142,7 @@ def dispatch(request: dict, *, cancel=None, progress=None) -> dict:
     if not isinstance(task, str):
         return {"status": "invalid"}
     account_actions = {"tesseract", "sweep_illusion", "member_purchase"}
-    extended_tasks = (bot_long_tasks.LONG_TASKS | bot_long_tasks.SHOP_TASKS | account_actions
+    extended_tasks = (bot_long_tasks.LONG_TASKS | bot_long_tasks.SHOP_TASKS | account_actions | bot_queries.TASKS
                       | {"long_info", "account_view", "filter_preview"})
     if (action != "run" or task not in (TASKS.keys() | PHASE_TWO | extended_tasks)
             or not isinstance(code, str) or len(code) > (2400 if task in bot_long_tasks.SHOP_TASKS | {"filter_preview", "refresh_secret_paid"} else 255)
@@ -157,7 +157,11 @@ def dispatch(request: dict, *, cancel=None, progress=None) -> dict:
     args = None
     if task == "tesseract" and code:
         return {"status": "invalid"}
-    if task == "member_purchase":
+    if task in bot_queries.TASKS:
+        args = bot_queries.parse(task, code)
+        if args is None:
+            return {"status": "invalid"}
+    elif task == "member_purchase":
         match = bot_views.GUILD_ORDER.fullmatch(code)
         if not match:
             return {"status": "invalid"}
@@ -228,6 +232,11 @@ def dispatch(request: dict, *, cancel=None, progress=None) -> dict:
             account = appcore._bootstrap_and_register(account_id, auth, auth_refresher=refresh)
             bootstrapped = True
             account.require_current_day()
+            if task in bot_queries.TASKS:
+                extra = {} if task == "draw_history" and request.get("rateLuck") is True else None
+                with account.lock, account._request_scope():
+                    status, details = bot_queries.run(account, task, args, cancel, extra=extra)
+                return {"status": status, "auth": auth, "details": details, **(extra or {})}
             if task in account_actions:
                 with account.lock, account._request_scope():
                     status, details = bot_views.run_account_action(account, task, args)

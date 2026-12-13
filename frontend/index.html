@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/style.css?v=397">
   <link rel="stylesheet" href="/static/encyclopedia-card.css?v=7">
   <link rel="stylesheet" href="/static/encyclopedia-bond.css?v=1">
+  <link rel="stylesheet" href="/static/equipment-fit.css?v=4">
 </head>
 <body>
   <!-- Lucide interface icons (ISC): local sprite, colored through currentColor. -->
@@ -456,6 +457,11 @@
                 <span class="tool-tile-copy"><strong>自动分解</strong><small>一把抓住，顷刻炼化</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
+              <button class="tool-tile" type="button" data-tool="equipment-fit">
+                <span class="tool-icon tool-icon-equipment" aria-hidden="true"></span>
+                <span class="tool-tile-copy"><strong>装备推荐</strong><small>查看已有装备适合哪些角色</small></span>
+                <span class="tool-arrow" aria-hidden="true">→</span>
+              </button>
               <button class="tool-tile" type="button" data-tool="encyclopedia">
                 <span class="tool-icon tool-icon-hero-illustrated" aria-hidden="true"></span>
                 <span class="tool-tile-copy"><strong>图鉴查询</strong><small>图鉴图鉴，谁是星陨计划胸最大的女人？</small></span>
@@ -552,6 +558,42 @@
               <button type="button" class="btn primary" id="inventorySaleSubmit" disabled>批量传送</button>
             </div>
           </div>
+
+          <div class="tool-page hidden" id="equipmentFitPage">
+            <div class="tool-page-head">
+              <button class="tool-back" type="button" id="equipmentFitBack">← <span>返回工具箱</span></button>
+              <div class="tool-page-title"><h2>装备推荐</h2></div>
+            </div>
+            <div class="card fit-inventory">
+              <div class="fit-inventory-filters">
+                <label>套装 <select id="equipmentFitSet"><option value="">全部</option></select></label>
+                <label>等级 <select id="equipmentFitLevel"><option value="">全部</option></select></label>
+                <label>稀有度 <select id="equipmentFitRarity"><option value="">全部</option></select></label>
+                <label>部位 <select id="equipmentFitSlot">
+                  <option value="">全部</option><option value="weapon">武器</option><option value="helmet">头盔</option>
+                  <option value="armor">铠甲</option><option value="necklace">项链</option><option value="ring">戒指</option><option value="boots">鞋子</option>
+                </select></label>
+                <label>排序 <select id="equipmentFitSort">
+                  <option value="level">等级（从高到低）</option>
+                  <option value="enhance-desc">加点次数（从多到少）</option>
+                  <option value="enhance-asc">加点次数（从少到多）</option>
+                  <option value="score-desc">附属分数（从高到低）</option>
+                  <option value="score-asc">附属分数（从低到高）</option>
+                  <option value="obtained-desc">获得时间（从新到旧）</option>
+                  <option value="obtained-asc">获得时间（从旧到新）</option>
+                </select></label>
+                <button class="tool-back" type="button" id="equipmentFitReload">刷新列表</button>
+              </div>
+              <p class="fit-state" id="equipmentFitItemsStatus" role="status"></p>
+              <div class="fit-inventory-grid" id="equipmentFitItems"></div>
+              <div class="fit-inventory-pager hidden" id="equipmentFitPager">
+                <button class="tool-back" type="button" id="equipmentFitPrev">上一页</button>
+                <span id="equipmentFitPageNumber"></span>
+                <button class="tool-back" type="button" id="equipmentFitNext">下一页</button>
+              </div>
+            </div>
+          </div>
+
           <div class="tool-page hidden" id="equipmentFilterPage">
             <div class="tool-page-head">
               <button class="tool-back" type="button" id="toolboxBack">← <span>返回工具箱</span></button>
@@ -1179,6 +1221,32 @@
   <script src="/static/encyclopedia-media.js?v=4"></script>
   <script src="/static/encyclopedia-export.js?v=6"></script>
   <script src="/static/voting.js?v=2"></script>
+  <dialog id="equipmentFitDialog" class="fit-dialog" aria-labelledby="equipmentFitTitle">
+    <div class="fit-sheet">
+      <header class="fit-header">
+        <div><h2 id="equipmentFitTitle">适配角色</h2><p>按套装、主属性和副属性匹配配装流派</p></div>
+        <button id="equipmentFitClose" type="button" class="tool-back" autofocus>关闭</button>
+      </header>
+      <div class="fit-layout">
+        <aside class="fit-summary" id="equipmentFitSummary" aria-label="当前装备"></aside>
+        <section class="fit-rank" aria-label="适配排行">
+          <div class="fit-rank-head">
+            <select id="equipmentFitOrder" aria-label="角色推荐排序">
+              <option value="combined">综合推荐</option>
+              <option value="usage">词条利用率</option>
+              <option value="fit">纯适配度</option>
+              <option value="upgrade">换装收益</option>
+            </select>
+            <label class="fit-owned"><input id="equipmentFitOwned" type="checkbox"> 仅看已拥有</label>
+          </div>
+          <p class="fit-state" id="equipmentFitRankStatus" role="status"></p>
+          <p class="fit-state fit-note" id="equipmentFitRankNote" hidden></p>
+          <ol class="fit-rank-list" id="equipmentFitRows"></ol>
+          <button id="equipmentFitMore" type="button" class="tool-back" aria-expanded="false" aria-controls="equipmentFitRows" hidden></button>
+        </section>
+      </div>
+    </div>
+  </dialog>
   <script src="/static/reward-track.js?v=4"></script>
   <script src="/static/anniversary.js?v=3"></script>
   <script src="/static/activity-store.js?v=17"></script>
@@ -1186,7 +1254,8 @@
   <script src="/static/gacha-history.js?v=31"></script>
   <script src="/static/equipment-sale.js?v=13"></script>
   <script src="/static/saved-login.js?v=2"></script>
-  <script src="/static/app.js?v=348"></script>
+  <script src="/static/app.js?v=349"></script>
+  <script src="/static/equipment-fit.js?v=5"></script>
   <script src="/static/guild.js?v=16"></script>
   <script src="/static/guild-store.js?v=5"></script>
 </body>

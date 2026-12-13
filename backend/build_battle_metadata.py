@@ -67,8 +67,10 @@ def read_rows(source: Path, name: str):
             raise ValueError(f"Invalid battle table row: {name}:{number}")
         row = dict(zip(headers, values))
         # No translated descriptions, names, art, sound or animation metadata.
-        fields = (*TABLE_FIELDS[name], *(key for key in headers if "DynamicField" in key))
-        consumed = {key: row[key] for key in fields if row[key] != ""}
+        # Keep compatibility with older extracted Skill tables and fixtures.
+        skill_fields = ("AttRate",) if name == "Skill" and "AttRate" in headers else ()
+        fields = (*TABLE_FIELDS[name], *skill_fields, *(key for key in headers if "DynamicField" in key))
+        consumed = {key: row[key] for key in fields if row[key] != "" or key == "AttRate"}
         if any("\ufffd" in value for value in consumed.values()):
             raise ValueError(f"Invalid consumed battle text: {name}:{number}")
         yield number, consumed

@@ -381,7 +381,7 @@ def _selected_bonds(state, sid, now_ms, links):
     return None
 
 
-def recent_rating(pools, draws, rows, now_ms, state=None):
+def recent_rating(pools, draws, rows, now_ms, state=None, *, include_zero=False):
     """Rate featured five-stars in the six-week window ending at the current time."""
     week_ms = 7 * 24 * 60 * 60 * 1000
     utc_day = now_ms // (24 * 60 * 60 * 1000)
@@ -457,7 +457,7 @@ def recent_rating(pools, draws, rows, now_ms, state=None):
     label = '欧皇未遂'
     if missing:
         label = '概率资料不足'
-    elif hits:
+    elif hits or (include_zero and total):
         percentile = combined_percentile(samples, hits)
         # Treat roundoff at an exact decile boundary as a tie at that boundary.
         label = LUCK_TIERS[min(9, int(round(percentile, 10) // 10))]
@@ -549,6 +549,16 @@ class HistoryService:
         return [deepcopy(pools[sid]) for sid in sorted(wanted & pools.keys(),
                 key=lambda sid: (sid not in {'NormalSummon', 'GalaxySummon', 'MysticSummon'}, sid not in current, sid))]
 
+    def sync_pool(self, acc, pool):
+        """Fetch and commit one pool. Caller owns the account lock and data pin."""
+        mystic = pool['id'] == 'MysticSummon'
+        route = 'SummonLogHandler.' + ('QueryMysticSummonLogs' if mystic else 'QuerySummonLogs')
+        payload = {} if mystic else {'CommodityStaticID': pool['id']}
+        response = acc.client.call(route, acc.client._auth_data(payload))
+        if gacha.catalog().get('pools', {}).get(pool['id'], {}).get('slots'):
+            self.remember_combination(acc, pool['id'])
+        return self.store.merge(account_key(acc), pool, response)
+
     def step(self, acc):
         """One nonblocking account turn, invoked after the normal scheduler work."""
         from .maintenance import service as maintenance
@@ -577,13 +587,7 @@ class HistoryService:
                     sync['phase'] = 'syncing'
                     if sync['queue']:
                         pool = sync['queue'][0]
-                        mystic = pool['id'] == 'MysticSummon'
-                        route = 'SummonLogHandler.' + ('QueryMysticSummonLogs' if mystic else 'QuerySummonLogs')
-                        payload = {} if mystic else {'CommodityStaticID': pool['id']}
-                        response = acc.client.call(route, acc.client._auth_data(payload))
-                        if gacha.catalog().get('pools', {}).get(pool['id'], {}).get('slots'):
-                            self.remember_combination(acc, pool['id'])
-                        sync['added'] += self.store.merge(account_key(acc), pool, response)
+                        sync['added'] += self.sync_pool(acc, pool)
                         sync['queue'].pop(0)
                         sync['done'] += 1
                     if not sync['queue']:

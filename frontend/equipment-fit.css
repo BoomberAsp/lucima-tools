@@ -1,0 +1,125 @@
+.equip-popup > .fit-entry { margin: 10px auto 0; }
+.card-area > .fit-entry { align-self: center; }
+.star-source-fit-actions { align-items: center; flex-wrap: wrap; gap: 8px; }
+.fit-entry, .fit-header > .tool-back, #equipmentFitMore, .fit-inventory-filters button, .fit-inventory-pager button {
+  order: 0;
+  width: auto;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+
+.fit-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(860px, calc(100% - 28px));
+  max-width: none;
+  max-height: calc(100% - 28px);
+  padding: 0;
+  overflow: auto;
+  color: var(--text);
+  background: var(--panel-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.fit-dialog::backdrop { background: rgba(3, 7, 16, .65); }
+.fit-sheet { padding: clamp(12px, 3vw, 22px); }
+.fit-header, .fit-rank-head, .fit-inventory-actions, .fit-inventory-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fit-header { align-items: flex-start; margin-bottom: 18px; }
+.fit-header h2 { font-size: 20px; }
+.fit-header p, .fit-state, .fit-item-meta, .fit-role-copy small { color: var(--text-dim); font-size: 13px; }
+.fit-header p { margin-top: 4px; }
+.fit-layout { display: grid; grid-template-columns: minmax(225px, 0.85fr) minmax(0, 1.35fr); gap: 18px; }
+.fit-summary .eq-card-shell { margin-inline: auto; }
+.fit-item-meta { margin: 8px 0; text-align: center; overflow-wrap: anywhere; }
+.fit-rank-head { flex-wrap: wrap; padding-bottom: 8px; }
+.fit-rank > .fit-state { margin-bottom: 8px; line-height: 1.5; }
+.fit-rank { min-width: 0; }
+.fit-rank-list .fit-positive { color: var(--success, #21ad86); }
+.fit-rank-list .fit-negative { color: var(--accent); }
+.fit-owned { display: inline-flex; gap: 5px; align-items: center; font-size: 13px; }
+.fit-owned input { accent-color: var(--accent); }
+.fit-rank-list { list-style: none; }
+.fit-rank-list > li { border-top: 1px solid var(--border); }
+.fit-rank-list > li:last-child { border-bottom: 1px solid var(--border); }
+.fit-rank-list summary {
+  display: grid;
+  grid-template-columns: 22px 36px minmax(0, 1fr) auto 9px;
+  gap: 7px;
+  align-items: center;
+  min-height: 55px;
+  padding: 6px 3px;
+  list-style: none;
+  cursor: pointer;
+}
+.fit-rank-list summary:hover { background: var(--elev); }
+.fit-rank-list summary::-webkit-details-marker { display: none; }
+.fit-rank-list summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1px solid var(--text-dim);
+  border-bottom: 1px solid var(--text-dim);
+  transform: rotate(45deg);
+}
+.fit-rank-list details[open] summary::after { transform: rotate(225deg); }
+.fit-rank-list details ul { list-style: none; padding: 0 6px 9px 72px; font-size: 12px; color: var(--text-dim); line-height: 1.55; overflow-wrap: anywhere; }
+.fit-rank-list details ul li + li { margin-top: 4px; }
+.fit-rank-number { text-align: center; color: var(--text-dim); font: 12px var(--mono); }
+.fit-avatar-wrap {
+  width: 36px;
+  height: 36px;
+  background: var(--elev);
+  border-radius: 6px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+}
+.fit-avatar-wrap > * { grid-area: 1 / 1; }
+.fit-avatar { width: 100%; height: 100%; object-fit: cover; }
+.fit-role-copy strong, .fit-role-copy small { display: block; overflow-wrap: anywhere; }
+.fit-role-copy strong { font-size: 14px; }
+.fit-profile { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+#equipmentFitMore { margin-top: 10px; }
+#equipmentFitMore[hidden] { display: none; }
+
+.fit-inventory { padding: 16px; }
+.fit-inventory-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; }
+.fit-inventory-filters label { display: flex; align-items: center; gap: 5px; max-width: 100%; font-size: 13px; white-space: nowrap; }
+.fit-inventory-filters select, .fit-rank-head select {
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-solid);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.fit-rank-head select { font-size: 13px; }
+.fit-inventory-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 14px; }
+.fit-inventory-grid:not(:empty) { margin-top: 12px; }
+.fit-inventory-card { min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.fit-inventory-card .eq-card-shell { width: min(360px, 100%); margin-inline: auto; }
+.fit-inventory-actions { flex-wrap: wrap; margin: 8px auto 0; max-width: 360px; }
+.fit-inventory-actions small { color: var(--text-dim); overflow-wrap: anywhere; }
+.fit-inventory-pager { justify-content: center; margin-top: 14px; font-size: 13px; }
+.fit-inventory-pager button:disabled { opacity: .45; cursor: default; }
+
+@media (max-width: 650px) {
+  .fit-rank-list details ul { padding-left: 24px; }
+  .fit-layout { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .fit-header { margin-bottom: 10px; }
+}
+@media (max-width: 440px) {
+  .fit-rank-list summary { grid-template-columns: 17px 32px minmax(0, 1fr) 9px; }
+  .fit-rank-list summary::after { grid-column: 4; grid-row: 1; }
+  .fit-profile { grid-column: 3; }
+  .fit-avatar-wrap { width: 32px; height: 32px; }
+}

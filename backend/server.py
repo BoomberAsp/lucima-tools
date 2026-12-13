@@ -58,6 +58,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
     if update_service.is_installing() and path not in update_routes and not path.startswith("/api/encyclopedia/"):
         raise ApiError(409, "正在准备软件更新，请等待当前操作完成")
     if method == "POST":
+        if path == "/api/equipment-fit/rank":
+            return appcore.equipment_fit_rank(body)
         if path == "/api/encyclopedia/check":
             return encyclopedia_service.check(force=body.get("force") is True)
         if path == "/api/encyclopedia/bonds/check":
@@ -239,6 +241,10 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
                                     body.get("data"), body.get("useAuth", True),
                                     body.get("pass"))
     elif method == "GET":
+        if path == "/api/equipment-fit/items":
+            return appcore.equipment_fit_items(query.get("account"), query.get("level"),
+                                               query.get("slot"), query.get("page") or "1",
+                                               set_id=query.get("set"), rarity=query.get("rarity"), sort=query.get("sort"))
         if path == "/api/accounts":
             return appcore.list_accounts()
         if path == "/api/status":

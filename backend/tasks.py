@@ -1412,7 +1412,7 @@ def _prop_text(prop: dict) -> dict:
         text = f"{round(val * 100)}%"
     else:
         text = str(int(round(val)))
-    return {"type": pt, "label": label, "text": text}
+    return {"type": pt, "label": label, "text": text, "value": prop.get("Value")}
 
 
 def parse_equipment(equip: dict) -> dict:
@@ -1420,13 +1420,16 @@ def parse_equipment(equip: dict) -> dict:
     cl = equip.get("ClassLV")
     enhance = equip.get("Enhance")
     if enhance is None:
-        enhance = equip.get("EnhanceLevel", equip.get("LV", 0))
+        enhance = equip.get("EnhanceLevel")
+    if enhance is None:
+        enhance = equip.get("LV", 0)
     try:
         enhance = max(0, int(round(float(enhance))))
     except (TypeError, ValueError):
         enhance = 0
     main = _prop_text(equip.get("MainProp", {}) or {})
-    raw_subs = (equip.get("SubProps", {}) or {}).get("SourceValues", [])
+    source_values = (equip.get("SubProps", {}) or {}).get("SourceValues")
+    raw_subs = source_values or []
     subs = [_prop_text(s) for s in raw_subs]
     st = equip.get("Set", "")
     sid = equip.get("StaticID")
@@ -1456,10 +1459,12 @@ def parse_equipment(equip: dict) -> dict:
         # 注意：商店 85 过滤的严格判定走 _is_level_85_legendary 直接调用(仍 fail-fast)，此处仅展示。
         "is85Legendary": _safe_is_85(equip),
         "set": st,
+        "setKnown": "Set" in equip,
         "setCN": SET_CN.get(st, st),
         "setIcon": f"/assets/sets/{SET_ICON[st]}.png" if st in SET_ICON else None,
         "mainProp": main,
         "subProps": subs,
+        "subPropsKnown": isinstance(source_values, list),
         "auxScore": _aux_score(raw_subs),       # 副属性分数（wiki 换算规则）
     }
 

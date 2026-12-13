@@ -2025,6 +2025,7 @@ function freeShopResultHTML(state) {
       const label = status === "buying" ? "购买中…" : status === "bought" ? "已购买" : "购买";
       const tag = status === "bought" ? '<span class="eq-flag buy">已购买</span>' : "";
       return `<div class="shop-free-card-item">${equipCardHTML(card, tag)}
+        <button type="button" class="tool-back fit-entry" data-fit-card="${cardIndex}" aria-haspopup="dialog">查看适配角色</button>
         <div class="shop-free-card-actions"><button type="button" class="btn primary shop-free-buy" data-shelf-index="${index}"${status === "buying" || status === "bought" ? " disabled" : ""}>${label}</button></div>
         ${error ? `<div class="shop-free-card-error">${filterEscape(error)}</div>` : ""}</div>`;
     }).join("")}</div>`;
@@ -2038,6 +2039,9 @@ function renderFreeShopResult(id, state, email = activeAccount) {
   if (!area) return;
   area.classList.toggle("has-results", !!state?.legendaryMatches?.length);
   area.innerHTML = freeShopResultHTML(state);
+  area.querySelectorAll("[data-fit-card]").forEach(button => {
+    button.addEventListener("click", () => openEquipmentFit(state.legendaryMatches[Number(button.dataset.fitCard)], button));
+  });
   area.querySelectorAll(".shop-free-buy").forEach((button) => button.addEventListener("click", async () => {
     const shelfIndex = Number(button.dataset.shelfIndex);
     const current = account?.freeShopResult;
@@ -3415,6 +3419,7 @@ function renderPickArea(email) {
     : st === "skip" ? `<span class="eq-flag skip">已跳过</span>` : "";
   area.innerHTML = `
     ${equipCardHTML(c, stateTag)}
+    <button type="button" class="tool-back fit-entry" aria-haspopup="dialog">查看适配角色</button>
     <div class="card-foot">
       <div class="card-nav">
         <button type="button" class="cnav" data-nav="-1" ${cur === 0 ? "disabled" : ""}>◀</button>
@@ -3430,6 +3435,7 @@ function renderPickArea(email) {
   area.querySelectorAll(".cnav").forEach((b) =>
     b.addEventListener("click", () => { pk.cur += parseInt(b.dataset.nav); renderPickArea(email); })
   );
+  area.querySelector(".fit-entry").addEventListener("click", event => openEquipmentFit(c, event.currentTarget));
   area.querySelector(".card-skip").addEventListener("click", () => { pk.decided[pk.cur] = "skip"; pickNext(email); });
   area.querySelector(".card-buy").addEventListener("click", async () => {
     const buyBtn = area.querySelector(".card-buy");
@@ -3518,7 +3524,9 @@ function starSourceStateHTML(state) {
         const buttonText = cardState === "buying" ? "购买中…" : cardState === "bought" ? "已购买" : "购买";
         const error = (state.cardErrors || {})[shopIndex];
         return '<div class="star-source-card-item">' + equipCardHTML(card, stateTag)
-          + '<div class="star-source-card-actions"><button type="button" class="btn primary star-source-buy" data-shop-index="'
+          + '<div class="star-source-card-actions star-source-fit-actions">'
+          + `<button type="button" class="tool-back fit-entry" data-fit-card="${cardIndex}" aria-haspopup="dialog">查看适配角色</button>`
+          + '<button type="button" class="btn primary star-source-buy" data-shop-index="'
           + shopIndex + '"' + (cardState === "buying" || cardState === "bought" ? ' disabled' : '')
           + '>' + buttonText + '</button></div>'
           + (error ? '<div class="star-source-card-error">' + filterEscape(error) + '</div>' : '')
@@ -3562,6 +3570,9 @@ function renderStarSourceState(id, state, email = activeAccount) {
   if (!area) return;
   area.classList.toggle("has-results", !!state?.cards?.length);
   area.innerHTML = starSourceStateHTML(state);
+  area.querySelectorAll("[data-fit-card]").forEach(button => {
+    button.addEventListener("click", () => openEquipmentFit(state.cards[Number(button.dataset.fitCard)], button));
+  });
   bindStarSourceResultActions(id, email);
   setStarSourceStartState(id, email, starSourceRunning[email]
     ? (starSourceStopRequested[email] ? "stopping" : "running") : "idle");
@@ -7012,9 +7023,11 @@ function showEquipPopup(key, anchor) {
   const card = EQUIP_DROPS[key];
   if (!card) return;
   const pop = ensureEquipPopup();
-  pop.innerHTML = `<button type="button" class="ep-close">✕</button>${equipCardHTML(card)}`;
+  pop.innerHTML = `<button type="button" class="ep-close" aria-label="关闭装备详情">✕</button>${equipCardHTML(card)}
+    <button type="button" class="tool-back fit-entry" aria-haspopup="dialog">查看适配角色</button>`;
   pop.classList.remove("hidden");
   pop.querySelector(".ep-close").addEventListener("click", hideEquipPopup);
+  pop.querySelector(".fit-entry").addEventListener("click", event => openEquipmentFit(card, event.currentTarget));
 
   // 定位在链接附近，超出视口则回退
   const r = anchor.getBoundingClientRect();
@@ -7043,7 +7056,7 @@ document.addEventListener("click", (e) => {
     showEquipPopup(link.dataset.eqd, link);
     return;
   }
-  if (!e.target.closest("#equipPopup")) hideEquipPopup();
+  if (!e.target.closest("#equipPopup, #equipmentFitDialog")) hideEquipPopup();
   // 点在下拉之外就收起（下拉内部的点击已 stopPropagation / 自行处理）
   if (!e.target.closest(".dropdown")) {
     document.querySelectorAll(".dd-menu").forEach((m) => m.classList.add("hidden"));
@@ -9562,6 +9575,7 @@ async function initEncyclopedia() {
 function showToolboxPage(tool) {
   const pages = {
     "equipment-filter": "equipmentFilterPage",
+    "equipment-fit": "equipmentFitPage",
     "background-limit-test": "backgroundLimitTestPage",
     encyclopedia: "encyclopediaPage",
     gacha: "gachaPage",
@@ -9574,6 +9588,7 @@ function showToolboxPage(tool) {
   document.querySelectorAll("#section-toolbox .tool-page").forEach((entry) => entry.classList.add("hidden"));
   page.classList.remove("hidden");
   if (tool === "equipment-filter") renderEquipmentFilterWorkspace();
+  if (tool === "equipment-fit") loadEquipmentFitItems();
   if (tool === "background-limit-test") enterBackgroundLimitTestPage();
   if (tool === "encyclopedia") initEncyclopedia();
   if (tool === "gacha") enterGachaPage();
